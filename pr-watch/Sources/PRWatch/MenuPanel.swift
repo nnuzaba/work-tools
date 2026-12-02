@@ -10,6 +10,52 @@ struct PanelRowItem: Identifiable {
     let octicon: Octicon
     let tint: Color
     let url: URL
+    /// How far the row sits under the PR it's stacked on. 0 for the bottom of a stack or a lone PR.
+    var stackDepth = 0
+}
+
+/// A PR placed in display order, plus where it sits in its stack.
+struct StackedPR {
+    let pr: PullRequest
+    let depth: Int
+    /// "stack 2/3", or nil when the PR isn't part of a stack.
+    let stackLabel: String?
+}
+
+/// Puts stacked PRs next to each other. A PR is stacked on another when its base branch is the
+/// other PR's branch, in the same repo. Each stack takes the spot of its highest PR in `prs`,
+/// and lists its PRs from the bottom of the stack up.
+func groupedByStack(_ prs: [PullRequest]) -> [StackedPR] {
+    func branchKey(_ repo: String, _ branch: String) -> String { "\(repo):\(branch)" }
+    let prByBranch = Dictionary(prs.map { (branchKey($0.repository.nameWithOwner, $0.headRefName), $0) },
+                                uniquingKeysWith: { first, _ in first })
+    func parent(of pr: PullRequest) -> PullRequest? {
+        prByBranch[branchKey(pr.repository.nameWithOwner, pr.baseRefName)].flatMap { $0.id == pr.id ? nil : $0 }
+    }
+    var childrenByID: [String: [PullRequest]] = [:]
+    for pr in prs { if let parent = parent(of: pr) { childrenByID[parent.id, default: []].append(pr) } }
+
+    var placedIDs: Set<String> = []
+    var result: [StackedPR] = []
+    for pr in prs where !placedIDs.contains(pr.id) {
+        // Walk down to the bottom of the stack. The visited set guards against branch loops.
+        var root = pr
+        var visitedIDs: Set<String> = [pr.id]
+        while let next = parent(of: root), visitedIDs.insert(next.id).inserted { root = next }
+
+        var stack: [(PullRequest, Int)] = []
+        func collect(_ node: PullRequest, depth: Int) {
+            guard placedIDs.insert(node.id).inserted else { return }
+            stack.append((node, depth))
+            for child in childrenByID[node.id] ?? [] { collect(child, depth: depth + 1) }
+        }
+        collect(root, depth: 0)
+        for (index, (stackedPR, depth)) in stack.enumerated() {
+            let label = stack.count > 1 ? "stack \(index + 1)/\(stack.count)" : nil
+            result.append(StackedPR(pr: stackedPR, depth: depth, stackLabel: label))
+        }
+    }
+    return result
 }
 
 /// The dropdown under the menu bar icon, drawn by hand so it matches the design
@@ -60,7 +106,8 @@ struct MenuPanel: View {
                 .padding(.top, 8)
                 .padding(.bottom, 2)
             ForEach(rows.prefix(visibleCount)) { row in
-                PanelRow(panelState: panelState, octicon: row.octicon, tint: row.tint, title: row.title, detail: row.detail) {
+                PanelRow(panelState: panelState, octicon: row.octicon, tint: row.tint, title: row.title, detail: row.detail,
+                         stackDepth: row.stackDepth) {
                     NSWorkspace.shared.open(row.url)
                 }
             }
@@ -97,20 +144,21 @@ struct MenuPanel: View {
     }
 
     private var yourPRRows: [PanelRowItem] {
-        store.snapshot.myPRs.sorted { urgencyRank($0) < urgencyRank($1) }.map { pr in
-            let (octicon, tint, detail) = statusSummary(for: pr)
-            return PanelRowItem(id: pr.id, title: pr.title, detail: "\(shortName(pr.id)) · \(detail)",
-                                octicon: octicon, tint: tint, url: pr.url)
+        groupedByStack(store.snapshot.myPRs.sorted { urgencyRank($0) < urgencyRank($1) }).map { stacked in
+            let (octicon, tint, detail) = statusSummary(for: stacked.pr)
+            return rowItem(for: stacked, octicon: octicon, tint: tint, status: detail)
         }
     }
 
     /// Open PRs you've weighed in on. Waiting on your review comes first, then waiting
     /// on the author, then approved. Within each group, the newest activity stays on top.
     private var reviewingRows: [PanelRowItem] {
-        store.snapshot.reviewingPRs
+        let sortedPRs = store.snapshot.reviewingPRs
             .enumerated()
             .sorted { (reviewingRank($0.element), $0.offset) < (reviewingRank($1.element), $1.offset) }
-            .map { _, pr in
+            .map(\.element)
+        return groupedByStack(sortedPRs).map { stacked in
+                let pr = stacked.pr
                 // Approved PRs get the usual status. Otherwise just say whose turn it is:
                 // yours (they acted last) or the author's (you acted last).
                 let (octicon, tint, detail): (Octicon, Color, String) = switch reviewingRank(pr) {
@@ -118,9 +166,15 @@ struct MenuPanel: View {
                 case 1: (.waitingOnAuthor, GitHubColor.neutral, "waiting on author")
                 default: statusSummary(for: pr)
                 }
-                return PanelRowItem(id: pr.id, title: pr.title, detail: "\(shortName(pr.id)) · \(detail)",
-                                    octicon: octicon, tint: tint, url: pr.url)
+                return rowItem(for: stacked, octicon: octicon, tint: tint, status: detail)
             }
+    }
+
+    private func rowItem(for stacked: StackedPR, octicon: Octicon, tint: Color, status: String) -> PanelRowItem {
+        let pr = stacked.pr
+        let detailParts = [shortName(pr.id), stacked.stackLabel, status].compactMap { $0 }
+        return PanelRowItem(id: pr.id, title: pr.title, detail: detailParts.joined(separator: " · "),
+                            octicon: octicon, tint: tint, url: pr.url, stackDepth: stacked.depth)
     }
 
     /// 0 = waiting on your review, 1 = waiting on the author, 2 = approved.
@@ -167,6 +221,8 @@ struct PanelRow: View {
     let title: String
     var detail: String? = nil
     var shortcutHint: String? = nil
+    /// Indents stacked PRs under the PR they build on. Capped so deep stacks still fit.
+    var stackDepth = 0
     let action: () -> Void
 
     private var isHovered: Bool { panelState.hoveredRowKey == hoverKey }
@@ -175,6 +231,12 @@ struct PanelRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
+                if stackDepth > 0 {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, CGFloat(min(stackDepth, 3) - 1) * 12)
+                }
                 Group {
                     if let octicon {
                         octicon.image.resizable().frame(width: 16, height: 16)

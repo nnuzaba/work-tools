@@ -12,6 +12,9 @@ struct PullRequest: Identifiable, Decodable {
     /// OPEN, CLOSED, or MERGED.
     let state: String
     let updatedAt: Date
+    /// The branch this PR merges into, and the PR's own branch. Used to spot stacked PRs.
+    let baseRefName: String
+    let headRefName: String
     let repository: Repo
     let commits: Commits
     /// The last few comments, reviews, and pushes. Only fetched for PRs you commented on or reviewed.
@@ -156,7 +159,7 @@ enum GitHub {
       }
     }
     fragment prFields on PullRequest {
-      number title url isDraft reviewDecision mergeable state updatedAt
+      number title url isDraft reviewDecision mergeable state updatedAt baseRefName headRefName
       repository { nameWithOwner }
       commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
     }
