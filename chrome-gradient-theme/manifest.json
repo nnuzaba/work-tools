@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Gradient Frame",
+  "version": "1.0",
+  "description": "Paints the window frame (and the tab strip behind it) with a gradient.",
+  "theme": {
+    "images": {
+      "theme_frame": "images/frame.png",
+      "theme_frame_inactive": "images/frame.png"
+    },
+    "colors": {
+      "frame": [30, 27, 75],
+      "frame_inactive": [30, 27, 75],
+      "tab_background_text": [237, 233, 254],
+      "tab_background_text_inactive": [196, 181, 253]
+    }
+  }
+}
