@@ -186,53 +186,14 @@ final class PanelState: ObservableObject {
     @Published var showDone = false
     @Published var renamingTaskID: UUID?
     @Published var renameDraft = ""
-    /// True while the panel is shrunk to the island at the top of the screen because it isn't the focused window.
-    @Published var isShowingIsland = false
-    /// True while the island is open to its editor, after a click.
-    @Published var isIslandOpen = false
-    /// The name typed into the open island. It's saved to the task only on Return or when the island closes.
-    @Published var islandTitleDraft = ""
+    /// True while the full panel is dropped down from the island. False while it's the closed strip.
+    @Published var isPanelOpen = false
     /// The notch's width and the menu bar's height on the island's screen. The width is 0 on a screen with no notch.
     @Published var islandNotchWidth: CGFloat = 0
     @Published var islandStripHeight: CGFloat = 32
-    @Published var themeName = UserDefaults.standard.string(forKey: "theme") ?? themes[0].name {
-        didSet { UserDefaults.standard.set(themeName, forKey: "theme") }
-    }
-
-    /// How tall the task list is in full, and how tall its scroll box is on screen. Used to size the panel to fit.
-    var listContentHeight: CGFloat = 0
-    var listBoxHeight: CGFloat = 0
-    private var panelFitAlreadyQueued = false
-
-    /// Grows or shrinks the panel so the task list fits with no empty space under it.
-    /// The resize waits for the next turn of the run loop, and several calls in a row share one resize.
-    /// Resizing the window while SwiftUI is still laying it out made layout run again forever, freezing the app on ⌘↩.
-    func fitPanelToList() {
-        guard !panelFitAlreadyQueued else { return }
-        panelFitAlreadyQueued = true
-        DispatchQueue.main.async { [self] in
-            panelFitAlreadyQueued = false
-            guard listContentHeight > 0, listBoxHeight > 0 else { return }
-            (NSApp.windows.first { $0 is FloatingPanel } as? FloatingPanel)?
-                .fitHeight(adding: listContentHeight - listBoxHeight)
-        }
-    }
-
-    var theme: Theme { themes.first { $0.name == themeName } ?? themes[0] }
-
-    func openIsland(for store: TaskStore) {
-        guard !isIslandOpen else { return }
-        islandTitleDraft = store.currentTask?.title ?? ""
-        isIslandOpen = true
-    }
-
-    func closeIsland(saving: Bool, in store: TaskStore) {
-        guard isIslandOpen else { return }
-        if saving, let current = store.currentTask, islandTitleDraft != current.title {
-            store.rename(current.id, to: islandTitleDraft)
-        }
-        isIslandOpen = false
-    }
+    /// How tall the task list is in full, and the most room it may take before it scrolls.
+    @Published var listContentHeight: CGFloat = 0
+    @Published var maxListHeight: CGFloat = 500
 
     /// Fits the island to the notch and menu bar of `screen`.
     func measureIsland(on screen: NSScreen?) {
@@ -243,6 +204,7 @@ final class PanelState: ObservableObject {
             islandNotchWidth = 0
         }
         islandStripHeight = max(screen.frame.maxY - screen.visibleFrame.maxY, 24)
+        maxListHeight = max(screen.visibleFrame.height - 220, 200)
     }
 }
 
@@ -252,38 +214,9 @@ extension Color {
     }
 }
 
-/// A look for the whole panel: the background, the card gradients, and whether text is light or dark.
-/// A glass theme makes the panel and running cards see-through Liquid Glass, and uses its colors only as tints.
-struct Theme {
-    let name: String
-    let background: [Color]
-    let cards: [[Color]]
-    let isDark: Bool
-    let isGlass: Bool
-
-    init(_ name: String, background: [UInt32], cards: [[UInt32]], isDark: Bool = true, isGlass: Bool = false) {
-        self.name = name
-        self.background = background.map(Color.init(hex:))
-        self.cards = cards.map { $0.map(Color.init(hex:)) }
-        self.isDark = isDark
-        self.isGlass = isGlass
-    }
-}
-
-let themes = [
-    Theme("Midnight", background: [0x1F1A3D, 0x3D1A52],
-          cards: [[0xFF5C8F, 0xFF9E45], [0x805CFF, 0x3DA1FF], [0x00C2AD, 0x73DB57], [0xF04DDB, 0x8566FF]]),
-    Theme("Sunset", background: [0x2B1320, 0x4A1F2A],
-          cards: [[0xFF6B6B, 0xFFB347], [0xFF4E8A, 0xFF8F6B], [0xF7B733, 0xFC4A1A], [0xE96443, 0x904E95]]),
-    Theme("Ocean", background: [0x0B1D33, 0x0E3A4A],
-          cards: [[0x2193B0, 0x6DD5ED], [0x1CB5E0, 0x4E54C8], [0x11998E, 0x38EF7D], [0x4568DC, 0x00C9A7]]),
-    Theme("Matcha", background: [0x14231B, 0x1F3A2B],
-          cards: [[0x56AB2F, 0xA8E063], [0x11998E, 0x7BD389], [0x3A9D78, 0x9FD9A8], [0x8BBF3F, 0x3E9E5B]]),
-    Theme("Daylight", background: [0xFFF7EC, 0xFDE8EF],
-          cards: [[0xFF7EB3, 0xFF9F6E], [0x7F7FFF, 0x5AB8FF], [0x2EC4B6, 0x6BCB5B], [0xB57BFF, 0xFF7EB3]], isDark: false),
-    Theme("Liquid Glass", background: [0x1A1A2E, 0x1A1A2E],
-          cards: [[0xFF5C8F, 0xFF9E45], [0x805CFF, 0x3DA1FF], [0x00C2AD, 0x73DB57], [0xF04DDB, 0x8566FF]], isGlass: true),
-]
+/// The gradients task cards are drawn with. Each task keeps one, picked from its id.
+let cardGradients: [[Color]] = [[0xFF5C8F, 0xFF9E45], [0x805CFF, 0x3DA1FF], [0x00C2AD, 0x73DB57], [0xF04DDB, 0x8566FF]]
+    .map { $0.map(Color.init(hex:)) }
 
 /// Shrinks a button a little while it's held down, so every click feels answered.
 struct Pressable: ButtonStyle {
@@ -436,9 +369,15 @@ final class HDRDiscView: NSView {
     }
 }
 
-/// Puts a 40-point `HDRDiscView` into SwiftUI.
+/// Puts an `HDRDiscView` into SwiftUI, `size` points across.
 struct HDRDisc: NSViewRepresentable {
-    func makeNSView(context: Context) -> HDRDiscView { HDRDiscView(frame: NSRect(x: 0, y: 0, width: 40, height: 40)) }
+    var size: CGFloat = 40
+
+    func makeNSView(context: Context) -> HDRDiscView { HDRDiscView(frame: NSRect(x: 0, y: 0, width: size, height: size)) }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: HDRDiscView, context: Context) -> CGSize? {
+        CGSize(width: size, height: size)
+    }
     func updateNSView(_ view: HDRDiscView, context: Context) {}
 }
 
@@ -447,33 +386,25 @@ struct ContentView: View {
     @ObservedObject var store: TaskStore
     @ObservedObject var ui: PanelState
     @FocusState private var renameFieldFocused: Bool
-    @FocusState private var islandFieldFocused: Bool
 
+    /// The whole app lives in one black island at the top middle of the screen, hugging the notch.
+    /// Closed, it's a strip with the current task's name and time. Clicked, the full panel drops down from it.
     var body: some View {
-        if ui.isShowingIsland { island } else { fullPanel }
-    }
-
-    /// The panel while it isn't in use: a black strip at the top middle of the screen that hugs the notch.
-    /// The current task's name sits left of the notch and its time right of it. Clicking it opens a small editor below.
-    private var island: some View {
-        let current = store.currentTask
-        let isOpen = ui.isIslandOpen
-        return Group {
-            if isOpen { islandEditor(current) } else { islandStrip(current) }
+        let cornerRadius: CGFloat = ui.isPanelOpen ? 28 : 16
+        Group {
+            if ui.isPanelOpen { fullPanel } else { islandStrip(store.currentTask) }
         }
-        .background(Color.black, in: UnevenRoundedRectangle(bottomLeadingRadius: isOpen ? 28 : 16,
-                                                            bottomTrailingRadius: isOpen ? 28 : 16, style: .continuous))
+        .background(Color.black, in: UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius,
+                                                            bottomTrailingRadius: cornerRadius, style: .continuous))
         // Ideal size, not the window's: the window is resized to fit this, so it can't size this.
         .fixedSize()
         // Waits a turn before resizing, since resizing the window mid-layout can make layout loop forever.
         .onGeometryChange(for: CGSize.self) { $0.size } action: { islandSize in
-            DispatchQueue.main.async { [ui] in
-                guard ui.isShowingIsland else { return }
-                (NSApp.windows.first { $0 is FloatingPanel } as? FloatingPanel)?.showAsIsland(contentSize: islandSize)
+            DispatchQueue.main.async {
+                (NSApp.windows.first { $0 is FloatingPanel } as? FloatingPanel)?.place(contentSize: islandSize)
             }
         }
         .ignoresSafeArea()
-        .foregroundStyle(.white)
         .fontDesign(.rounded)
         .environment(\.colorScheme, .dark)
     }
@@ -483,14 +414,10 @@ struct ContentView: View {
         let isRunning = current?.startedAt != nil
         let openCardCount = store.tasks.filter(\.showsAsCard).count
         let sideWidth: CGFloat = 170
-        return Button { openIsland() } label: {
+        return Button { openPanel() } label: {
             HStack(spacing: 0) {
                 HStack(spacing: 7) {
-                    if isRunning {
-                        FlickeringFire(scale: 0.5)
-                    } else {
-                        Circle().fill(Color(hex: 0xFFD43B)).frame(width: 12, height: 12)
-                    }
+                    if isRunning { FlickeringFire(scale: 0.5) } else { HDRDisc(size: 14) }
                     Text(current?.title ?? "Nothing running").font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 }
                 .frame(width: sideWidth, alignment: .leading)
@@ -511,69 +438,6 @@ struct ContentView: View {
         .buttonStyle(Pressable())
     }
 
-    /// The open island: rename the current task, pause or finish it, or switch to another one.
-    /// Return or clicking another window saves the name, and Escape closes without saving.
-    private func islandEditor(_ current: TaskItem?) -> some View {
-        let others = store.alphabetical.filter { $0.doneMinutes == nil && $0.id != current?.id }
-        return VStack(alignment: .leading, spacing: 12) {
-            if let current {
-                let isRunning = current.startedAt != nil
-                HStack(spacing: 12) {
-                    taskIcon(isRunning: isRunning)
-                    TextField("Task name", text: $ui.islandTitleDraft).textFieldStyle(.plain)
-                        .font(.system(size: 16, weight: .semibold))
-                        .padding(.horizontal, 10).padding(.vertical, 7)
-                        .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .focused($islandFieldFocused)
-                        .onAppear { islandFieldFocused = true }
-                        .onSubmit { ui.closeIsland(saving: true, in: store) }
-                        .onExitCommand { ui.closeIsland(saving: false, in: store) }
-                }
-                HStack(spacing: 8) {
-                    islandClock(current, size: 34)
-                    if !isRunning { Text("paused").font(.callout).foregroundStyle(.secondary) }
-                    Spacer()
-                    islandButton(isRunning ? "pause.fill" : "play.fill", help: isRunning ? "Pause" : "Resume",
-                                 fill: Color(white: 0.16)) {
-                        isRunning ? store.pause(current.id, keepOnCard: true) : store.start(current.id)
-                    }
-                    islandButton("checkmark", help: "Mark done", fill: Color(hex: 0x2F6B3A)) {
-                        saveIslandDraftThen { store.complete(current.id) }
-                    }
-                }
-            }
-            if !others.isEmpty {
-                Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
-                Text(current == nil ? "START" : "SWITCH TO").font(.caption2.bold()).tracking(0.8).foregroundStyle(.secondary)
-                ForEach(others.prefix(4)) { task in
-                    Button { saveIslandDraftThen { store.start(task.id) } } label: {
-                        HStack {
-                            Text(task.title).lineLimit(1)
-                            Spacer()
-                            Image(systemName: "play.fill").font(.caption).foregroundStyle(.secondary)
-                        }
-                        .font(.callout)
-                        .padding(.horizontal, 8).frame(height: 30)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(Pressable())
-                }
-            }
-            HStack {
-                Spacer()
-                Button { showFullPanel() } label: {
-                    Text("All tasks").font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(.white.opacity(0.1), in: Capsule())
-                }
-                .buttonStyle(Pressable())
-            }
-        }
-        .padding(.top, ui.islandStripHeight + 10)
-        .padding([.horizontal, .bottom], 20)
-        .frame(width: 440, alignment: .leading)
-    }
-
     /// The task's time so far, ticking every second. Orange while it runs, yellow while paused.
     private func islandClock(_ task: TaskItem, size: CGFloat) -> some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -583,53 +447,10 @@ struct ContentView: View {
         }
     }
 
-    /// A flickering fire on a dark disc while a task runs, or a glowing HDR yellow pause icon while it's paused.
-    private func taskIcon(isRunning: Bool) -> some View {
-        Group {
-            if isRunning {
-                FlickeringFire()
-            } else {
-                Image(systemName: "pause.fill").font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(Color.black.opacity(0.75))
-            }
-        }
-        .frame(width: 40, height: 40)
-        .background {
-            if isRunning {
-                Circle().fill(LinearGradient(colors: [Color(hex: 0x3A1F14), Color(hex: 0x1A0F0C)],
-                                             startPoint: .top, endPoint: .bottom))
-            } else {
-                HDRDisc()
-            }
-        }
-    }
-
-    private func islandButton(_ symbol: String, help: String, fill: Color, action: @escaping () -> Void) -> some View {
-        Button { act(action) } label: {
-            Image(systemName: symbol).font(.system(size: 15, weight: .bold))
-                .frame(width: 44, height: 44).background(fill, in: Circle())
-        }
-        .buttonStyle(Pressable())
-        .help(help)
-    }
-
-    /// Clicking the closed island opens the editor and focuses the panel so the name can be typed into.
-    private func openIsland() {
-        ui.openIsland(for: store)
+    /// Clicking the strip focuses the panel, which drops the full panel down (see `showIslandWhenUnfocused`).
+    private func openPanel() {
+        ui.isPanelOpen = true
         NSApp.windows.first { $0 is FloatingPanel }?.makeKey()
-    }
-
-    /// Saves a typed name before a change that moves to another task, then closes the island.
-    private func saveIslandDraftThen(_ change: () -> Void) {
-        ui.closeIsland(saving: true, in: store)
-        act(change)
-    }
-
-    /// Leaves the island and grows back into the full panel where it was before.
-    private func showFullPanel() {
-        ui.closeIsland(saving: true, in: store)
-        ui.isShowingIsland = false
-        (NSApp.windows.first { $0 is FloatingPanel } as? FloatingPanel)?.expand()
     }
 
     @ViewBuilder private var fullPanel: some View {
@@ -650,14 +471,6 @@ struct ContentView: View {
                 Spacer()
                 Group {
                     Menu {
-                        Picker("Theme", selection: $ui.themeName) {
-                            ForEach(themes, id: \.name) { Text($0.name).tag($0.name) }
-                        }
-                        .pickerStyle(.inline)
-                    } label: { Image(systemName: "paintpalette") }
-                        .menuStyle(.button).buttonStyle(.borderless).menuIndicator(.hidden).fixedSize()
-                        .help("Theme")
-                    Menu {
                         Button("Clear Done and start a new day") { act { store.startNewDay() } }
                     } label: { Image(systemName: "arrow.counterclockwise") }
                         .menuStyle(.button).buttonStyle(.borderless).menuIndicator(.hidden).fixedSize()
@@ -666,8 +479,6 @@ struct ContentView: View {
                 }
                 .foregroundStyle(.secondary)
             }
-            // Stretch the grab area over the panel's padding, so the whole top edge drags too.
-            .background(DragHandle().padding(EdgeInsets(top: -12, leading: -12, bottom: -5, trailing: -12)))
             HStack(spacing: 6) {
                 Image(systemName: "plus").foregroundStyle(.secondary)
                 TextField("Add a task  ·  ⌘↩ starts it", text: $ui.draft).textFieldStyle(.plain)
@@ -695,22 +506,16 @@ struct ContentView: View {
                         if ui.showDone { ForEach(done) { doneRow($0) } }
                     }
                 }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { ui.listContentHeight = $0; ui.fitPanelToList() }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { ui.listContentHeight = $0 }
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { ui.listBoxHeight = $0; ui.fitPanelToList() }
+            // The list shows in full until it would run off the screen, then scrolls.
+            .frame(height: min(ui.listContentHeight, ui.maxListHeight))
         }
         .buttonStyle(Pressable())
-        .fontDesign(.rounded)
-        .padding(12)
-        .ignoresSafeArea(edges: .top)
-        .frame(minWidth: 260, minHeight: 160)
-        .background(LinearGradient(colors: ui.theme.background, startPoint: .top, endPoint: .bottom)
-            .opacity(ui.theme.isGlass ? 0 : 1).ignoresSafeArea())
-        .background(Color.clear
-            .glassEffect(ui.theme.isGlass ? .regular.tint(ui.theme.background[0].opacity(0.35)) : .identity, in: .rect)
-            .ignoresSafeArea())
-        .environment(\.colorScheme, ui.theme.isDark ? .dark : .light)
-        .animation(.easeOut(duration: 0.25), value: ui.themeName)
+        // Starts below the notch and menu bar, which cover the top of the island.
+        .padding(.top, ui.islandStripHeight + 8)
+        .padding([.horizontal, .bottom], 16)
+        .frame(width: 440)
     }
 
     /// A big card for a task that's running, or paused but kept on screen. Paused cards fade a bit.
@@ -737,12 +542,9 @@ struct ContentView: View {
         .foregroundStyle(.white)
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(LinearGradient(colors: colors(task), startPoint: .topLeading, endPoint: .bottomTrailing)
-            .opacity(ui.theme.isGlass ? 0.55 : 1), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        // Glass inside the glass panel renders flat gray, so glass cards fake it with a see-through tint and a bright rim.
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(.white.opacity(ui.theme.isGlass ? 0.3 : 0), lineWidth: 1))
-        .shadow(color: colors(task)[0].opacity(ui.theme.isGlass ? 0.3 : 0.45), radius: 8, y: 3)
+        .background(LinearGradient(colors: colors(task), startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: colors(task)[0].opacity(0.45), radius: 8, y: 3)
         .transition(.scale(scale: 0.95).combined(with: .opacity))
         .contextMenu { menu(task) }
     }
@@ -768,8 +570,7 @@ struct ContentView: View {
 
     /// Each task keeps the same card gradient, picked from its id.
     private func colors(_ task: TaskItem) -> [Color] {
-        let cards = ui.theme.cards
-        return cards[Int(task.id.uuid.0) % cards.count]
+        cardGradients[Int(task.id.uuid.0) % cardGradients.count]
     }
 
     private func todoRow(_ task: TaskItem) -> some View {
@@ -882,163 +683,44 @@ struct ContentView: View {
     }
 }
 
-/// The empty strip behind the header that moves the panel.
-/// Shows an open hand on hover and a closed hand while dragging, then snaps to a corner on release.
-final class DragHandleView: NSView {
-    private var grabOffset = NSPoint.zero
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
-                                       owner: self))
-    }
-
-    override func cursorUpdate(with event: NSEvent) { NSCursor.openHand.set() }
-    override func mouseEntered(with event: NSEvent) { NSCursor.openHand.set() }
-    override func mouseExited(with event: NSEvent) { NSCursor.arrow.set() }
-
-    override func mouseDown(with event: NSEvent) {
-        guard let origin = window?.frame.origin else { return }
-        let mouse = NSEvent.mouseLocation
-        grabOffset = NSPoint(x: mouse.x - origin.x, y: mouse.y - origin.y)
-        NSCursor.closedHand.set()
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard let panel = window as? FloatingPanel else { return }
-        let mouse = NSEvent.mouseLocation
-        let draggedTo = NSRect(origin: NSPoint(x: mouse.x - grabOffset.x, y: mouse.y - grabOffset.y), size: panel.frame.size)
-        panel.setFrameOrigin(panel.keepingHeaderOnScreen(draggedTo).origin)
-        NSCursor.closedHand.set()
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        (window as? FloatingPanel)?.snapToNearbyCorner()
-        let mouseStillOnHandle = window.map { bounds.contains(convert($0.mouseLocationOutsideOfEventStream, from: nil)) } ?? false
-        (mouseStillOnHandle ? NSCursor.openHand : NSCursor.arrow).set()
-    }
+/// The screen the island lives on: the one with a notch if there is one, else the main screen with the menu bar.
+@MainActor func islandScreen() -> NSScreen? {
+    NSScreen.screens.first { $0.auxiliaryTopLeftArea != nil } ?? NSScreen.screens.first
 }
 
-/// Puts a `DragHandleView` behind SwiftUI content.
-struct DragHandle: NSViewRepresentable {
-    func makeNSView(context: Context) -> DragHandleView { DragHandleView() }
-    func updateNSView(_ view: DragHandleView, context: Context) {}
-}
-
-/// A small always-on-top window that shows on every Space, including over full-screen apps.
-/// Clicking it does not pull focus away from the app you are working in.
+/// An always-on-top window at the top middle of the screen, over the menu bar, that shows on every Space,
+/// including over full-screen apps. Clicking it does not pull focus away from the app you are working in.
+/// It's always exactly the size of its SwiftUI content, which `place(contentSize:)` sets.
 final class FloatingPanel: NSPanel {
-    private var fittedHeight: CGFloat?
-    /// The full panel's frame, kept while the panel is shrunk to the island so it can grow back to the same spot.
-    private var frameBeforeCollapse: NSRect?
-    private var growAnimationRunning = false
-
     init(content: NSView) {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 300, height: 320),
-                   styleMask: [.titled, .resizable, .utilityWindow, .fullSizeContentView, .nonactivatingPanel],
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 300, height: 32),
+                   // Borderless, so the system doesn't round the top corners that meet the screen's edge.
+                   styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
         title = "Today"
-        level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         isFloatingPanel = true
+        // Set after `isFloatingPanel`, which resets the level. The floating level sits under the menu bar.
+        level = .statusBar
         hidesOnDeactivate = false
-        // A clear window lets the glass theme show the desktop through. Other themes paint over all of it anyway.
+        hasShadow = true
+        // A clear window lets the island's rounded bottom corners show the desktop behind them.
         isOpaque = false
         backgroundColor = .clear
-        titlebarAppearsTransparent = true
-        titleVisibility = .hidden
-        // Only the header's drag handle moves the panel, so every drag can end with a corner snap.
         isMovable = false
-        [.closeButton, .miniaturizeButton, .zoomButton].forEach { standardWindowButton($0)?.isHidden = true }
         contentView = content
-        if !setFrameUsingName("TaskFloat") { center() }
-        setFrame(keepingHeaderOnScreen(frame), display: false)
-        setFrameAutosaveName("TaskFloat")
     }
 
     override var canBecomeKey: Bool { true }
 
-    /// AppKit normally pushes a window up out of the Dock's strip when it reopens. Using our own rule instead
-    /// keeps the panel in a bottom corner it was snapped to, while still keeping the header reachable.
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        // The island sits over the menu bar on purpose, so it's left where it is.
-        frameBeforeCollapse == nil ? keepingHeaderOnScreen(frameRect) : frameRect
-    }
+    /// AppKit would push the window down out of the menu bar, where the island sits on purpose.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
-    /// Moves `rect` just enough that its header can still be grabbed: the top edge stays below the menu bar,
-    /// and the middle of the header stays on a screen. The bottom may still hang under the Dock.
-    func keepingHeaderOnScreen(_ rect: NSRect) -> NSRect {
-        let headerMiddle = NSPoint(x: rect.midX, y: rect.maxY - 1)
-        let headerScreen = NSScreen.screens.first { $0.frame.contains(headerMiddle) } ?? screen ?? NSScreen.main
-        guard let area = headerScreen?.visibleFrame else { return rect }
-        var fixed = rect
-        fixed.origin.y = min(rect.minY, area.maxY - rect.height)
-        fixed.origin.x = min(max(rect.minX, area.minX - rect.width / 2), area.maxX - rect.width / 2)
-        return fixed
-    }
-
-    /// Grows or shrinks the panel by `change` points, but never taller than the screen.
-    /// A panel in the bottom half of the screen keeps its bottom edge still, so it stays tucked in a bottom corner.
-    /// Skips heights it already fit to, so dragging the panel taller by hand sticks until the list changes.
-    func fitHeight(adding change: CGFloat) {
-        guard isVisible, frameBeforeCollapse == nil, !growAnimationRunning, let area = screen?.visibleFrame else { return }
-        let height = min(frame.height + change, area.height - 24)
-        guard abs(height - (fittedHeight ?? frame.height)) > 0.5 else { return }
-        fittedHeight = height
-        let originY = frame.midY < area.midY ? frame.minY : frame.maxY - height
-        setFrame(keepingHeaderOnScreen(NSRect(x: frame.minX, y: originY, width: frame.width, height: height)), display: true)
-    }
-
-    /// The screen the full panel is on, which is where the island shows.
-    var fullPanelScreen: NSScreen? {
-        let full = frameBeforeCollapse ?? frame
-        return NSScreen.screens.first { $0.frame.contains(NSPoint(x: full.midX, y: full.maxY - 1)) } ?? screen ?? NSScreen.main
-    }
-
-    /// Shrinks the panel to the island: centered at the very top of the screen, over the menu bar and the notch.
-    /// Called again when the island changes size. The saved frame stays the full one, so a restart doesn't open as the island.
-    func showAsIsland(contentSize: NSSize) {
-        guard let area = fullPanelScreen?.frame else { return }
-        if frameBeforeCollapse == nil {
-            frameBeforeCollapse = frame
-            setFrameAutosaveName("")
-            // The floating level sits under the menu bar, which would hide the island.
-            level = .statusBar
-        }
-        // The content fills the whole window, title bar included, so the window is exactly the island's size.
+    /// Sizes the window to the island and centers it at the very top of the island's screen.
+    func place(contentSize: NSSize) {
+        guard let area = islandScreen()?.frame else { return }
         let origin = NSPoint(x: area.midX - contentSize.width / 2, y: area.maxY - contentSize.height)
         setFrame(NSRect(origin: origin, size: contentSize), display: true)
-    }
-
-    /// Grows the island back into the full panel where it was before, with a quick ease-out.
-    /// Height fitting waits until the grow is done, so it can't cut the animation short.
-    func expand() {
-        guard let full = frameBeforeCollapse else { return }
-        frameBeforeCollapse = nil
-        level = .floating
-        growAnimationRunning = true
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.22
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            animator().setFrame(keepingHeaderOnScreen(full), display: true)
-        } completionHandler: { [self] in
-            growAnimationRunning = false
-            setFrameAutosaveName("TaskFloat")
-        }
-    }
-
-    /// If the panel was let go within 80 points of a screen corner, glides it neatly into that corner.
-    /// Bottom corners use the real screen edge, not the top of the Dock, because the Dock only fills the middle.
-    func snapToNearbyCorner() {
-        guard let screen else { return }
-        let area = screen.visibleFrame, gap: CGFloat = 12, reach: CGFloat = 80
-        let nearX = [area.minX + gap, area.maxX - gap - frame.width].first { abs(frame.minX - $0) < reach }
-        let nearY = [screen.frame.minY + gap, area.maxY - gap - frame.height].first { abs(frame.minY - $0) < reach }
-        guard let nearX, let nearY else { return }
-        setFrame(NSRect(origin: NSPoint(x: nearX, y: nearY), size: frame.size), display: true, animate: true)
     }
 
     /// This app has no menu bar, so Cmd+X/C/V/A/Z would do nothing in the text field. Send them by hand.
@@ -1076,41 +758,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let store = TaskStore()
         self.store = store
         let hosting = NSHostingView(rootView: ContentView(store: store, ui: ui))
-        // Let the user drag the window to any size instead of snapping it to the content's size.
-        hosting.sizingOptions = [.minSize]
-        // The title bar is hidden, so its safe area would only add empty space, which made the island window too tall.
+        // The window is sized to the island by `place(contentSize:)`, not by the hosting view.
+        hosting.sizingOptions = []
+        // The window sits under the notch and menu bar on purpose, so their safe area would only add empty space.
         hosting.safeAreaRegions = []
         let panel = FloatingPanel(content: hosting)
         panel.orderFrontRegardless()
         self.panel = panel
-        // The list measures itself before the panel is on screen, when fitting is skipped, so fit once it shows.
-        DispatchQueue.main.async { ui.fitPanelToList() }
         addMenuBarItem()
         registerToggleHotKey()
-        showIslandWhenUnfocused(panel, ui: ui, store: store)
+        showIslandWhenUnfocused(panel, ui: ui)
         let workspaceEvents = NSWorkspace.shared.notificationCenter
         for sleepEvent in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
             workspaceEvents.addObserver(self, selector: #selector(pauseAllForSleep), name: sleepEvent, object: nil)
         }
     }
 
-    /// Shrinks the panel to the closed island once you click into another window, saving any name typed into it.
-    /// Focusing the panel while it's the island opens the island's editor; only "All tasks" brings back the full panel.
-    /// It starts as the island, since it starts unfocused.
-    @MainActor private func showIslandWhenUnfocused(_ panel: FloatingPanel, ui: PanelState, store: TaskStore) {
+    /// Drops the full panel down while the panel is the focused window, and closes it back to the strip
+    /// once you click into another window. It starts closed, since it starts unfocused.
+    @MainActor private func showIslandWhenUnfocused(_ panel: FloatingPanel, ui: PanelState) {
         let events = NotificationCenter.default
         events.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { _ in
             MainActor.assumeIsolated {
-                ui.closeIsland(saving: true, in: store)
-                ui.measureIsland(on: panel.fullPanelScreen)
-                ui.isShowingIsland = true
+                ui.measureIsland(on: islandScreen())
+                ui.isPanelOpen = false
             }
         }
         events.addObserver(forName: NSWindow.didBecomeKeyNotification, object: panel, queue: .main) { _ in
-            MainActor.assumeIsolated { if ui.isShowingIsland { ui.openIsland(for: store) } }
+            MainActor.assumeIsolated { ui.isPanelOpen = true }
         }
-        ui.measureIsland(on: panel.fullPanelScreen)
-        ui.isShowingIsland = true
+        ui.measureIsland(on: islandScreen())
+        ui.isPanelOpen = false
     }
 
     /// Pauses every running task when the display or the whole Mac goes to sleep, so idle time isn't counted.
