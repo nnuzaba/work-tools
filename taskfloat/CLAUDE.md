@@ -13,17 +13,17 @@ A floating always-on-top task timer. The whole app is one file, `TaskFloat.swift
 ## How the panel behaves
 
 - It's an `NSPanel` with `.nonactivatingPanel`: it can be the key window while another app stays frontmost.
-- **Shrinks to an icon when unfocused.** When the panel stops being the key window, it becomes a 48pt round button: a flickering fire while a task runs, or a yellow pause icon when nothing does. Clicking it makes the panel key, and the panel grows back with an animation. Launching the app usually makes the panel key, so it starts fully open.
-- **Hovering the icon shows the running task.** After the mouse rests on the icon for 0.25s, a label beside it shows the running task's name and its time so far, without opening the panel or taking focus. The label goes on the side facing the middle of the screen. A `HoverWatcherView` subview with `hitTest` returning nil sees the mouse without taking clicks.
-- While it's an icon, the window's frame autosave is turned off, so a restart reopens the full panel, not the icon.
+- **Shrinks to an island when unfocused.** When the panel stops being the key window, it becomes a black strip at the top middle of its screen, over the menu bar, hugging the notch: the current task's name left of the notch, its time right of it. The window level goes up to `.statusBar` while it's the island, or the menu bar would cover it. On a screen with no notch the middle gap shrinks to 12pt.
+- **Clicking the island opens a small editor**, not the full panel: rename the current task, pause or finish it, or switch to another. Return or clicking another window saves the name; Escape closes without saving. "All tasks" brings back the full panel. Launching the app makes the panel key, so it starts with the island's editor open.
+- While it's the island, the window's frame autosave is turned off, so a restart reopens the full panel's frame, not the island's.
 
 ## Gotchas
 
 - Never resize the window during a SwiftUI layout pass. Do it on the next run-loop turn (`DispatchQueue.main.async`), or layout loops forever and the app freezes.
-- `hosting.safeAreaRegions = []` matters: without it, the hidden title bar's safe area added about 24pt of empty space to the icon window.
+- `hosting.safeAreaRegions = []` matters: without it, the hidden title bar's safe area added about 24pt of empty space to the island window.
 - `@State` doesn't build with the Command Line Tools, so screen state lives in the `PanelState` class.
 - Animations that never stop belong in Core Animation layers (`FireView`), not SwiftUI. A `TimelineView` or `phaseAnimator` fire cost 5-7% CPU nonstop; the same fire as `CABasicAnimation`s costs 0%. Measure with `ps -o %cpu= -p $(pgrep -x TaskFloat)`.
-- A pointing-hand cursor over the icon was tried (a tracking-area `NSView` with `.activeAlways`) and never showed, so it was removed.
+- A pointing-hand cursor over the old round icon was tried (a tracking-area `NSView` with `.activeAlways`) and never showed, so it was removed.
 
 ## Checking a change without touching the user's screen
 

@@ -121,6 +121,11 @@ final class TaskStore: ObservableObject {
 
     func delete(_ id: UUID) { tasks.removeAll { $0.id == id } }
 
+    /// The running task, or else a paused task whose card is still up.
+    var currentTask: TaskItem? {
+        alphabetical.first { $0.startedAt != nil } ?? alphabetical.first { $0.isPausedOnCard == true }
+    }
+
     /// Today's list as plain text, used for history.md.
     func summary() -> String {
         let done = alphabetical.compactMap { t in t.doneMinutes.map { "- \(t.title) — \(Self.format(minutes: $0))" } }
@@ -181,12 +186,15 @@ final class PanelState: ObservableObject {
     @Published var showDone = false
     @Published var renamingTaskID: UUID?
     @Published var renameDraft = ""
-    /// True while the panel is shrunk to a small pill because it isn't the focused window.
-    @Published var isCollapsedToPill = false
-    /// True while the mouse rests on the pill, which then shows the running task and its time beside the icon.
-    @Published var isHoveringPill = false
-    /// Puts that label left of the icon when the pill sits on the right half of the screen, so it grows inward.
-    @Published var hoverLabelOnLeft = false
+    /// True while the panel is shrunk to the island at the top of the screen because it isn't the focused window.
+    @Published var isShowingIsland = false
+    /// True while the island is open to its editor, after a click.
+    @Published var isIslandOpen = false
+    /// The name typed into the open island. It's saved to the task only on Return or when the island closes.
+    @Published var islandTitleDraft = ""
+    /// The notch's width and the menu bar's height on the island's screen. The width is 0 on a screen with no notch.
+    @Published var islandNotchWidth: CGFloat = 0
+    @Published var islandStripHeight: CGFloat = 32
     @Published var themeName = UserDefaults.standard.string(forKey: "theme") ?? themes[0].name {
         didSet { UserDefaults.standard.set(themeName, forKey: "theme") }
     }
@@ -211,6 +219,31 @@ final class PanelState: ObservableObject {
     }
 
     var theme: Theme { themes.first { $0.name == themeName } ?? themes[0] }
+
+    func openIsland(for store: TaskStore) {
+        guard !isIslandOpen else { return }
+        islandTitleDraft = store.currentTask?.title ?? ""
+        isIslandOpen = true
+    }
+
+    func closeIsland(saving: Bool, in store: TaskStore) {
+        guard isIslandOpen else { return }
+        if saving, let current = store.currentTask, islandTitleDraft != current.title {
+            store.rename(current.id, to: islandTitleDraft)
+        }
+        isIslandOpen = false
+    }
+
+    /// Fits the island to the notch and menu bar of `screen`.
+    func measureIsland(on screen: NSScreen?) {
+        guard let screen else { return }
+        if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+            islandNotchWidth = screen.frame.width - left.width - right.width
+        } else {
+            islandNotchWidth = 0
+        }
+        islandStripHeight = max(screen.frame.maxY - screen.visibleFrame.maxY, 24)
+    }
 }
 
 extension Color {
@@ -327,9 +360,20 @@ final class FireView: NSView {
     }
 }
 
-/// Puts a 40-point `FireView` into SwiftUI.
+/// Puts a `FireView` into SwiftUI: 40 points square, times `scale`.
 struct FlickeringFire: NSViewRepresentable {
-    func makeNSView(context: Context) -> FireView { FireView(frame: NSRect(x: 0, y: 0, width: 40, height: 40)) }
+    var scale: CGFloat = 1
+
+    func makeNSView(context: Context) -> FireView {
+        let fire = FireView(frame: NSRect(x: 0, y: 0, width: 40 * scale, height: 40 * scale))
+        fire.layer?.sublayerTransform = CATransform3DMakeScale(scale, scale, 1)
+        return fire
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: FireView, context: Context) -> CGSize? {
+        CGSize(width: 40 * scale, height: 40 * scale)
+    }
+
     func updateNSView(_ view: FireView, context: Context) {}
 }
 
@@ -403,22 +447,146 @@ struct ContentView: View {
     @ObservedObject var store: TaskStore
     @ObservedObject var ui: PanelState
     @FocusState private var renameFieldFocused: Bool
+    @FocusState private var islandFieldFocused: Bool
 
     var body: some View {
-        if ui.isCollapsedToPill { collapsedPill } else { fullPanel }
+        if ui.isShowingIsland { island } else { fullPanel }
     }
 
-    /// The round icon shown while the panel isn't focused: a flickering fire while a task runs,
-    /// or a glowing HDR yellow pause icon when nothing does, so idle time stands out.
-    /// While running, a badge shows how many task cards are open if it's more than one.
-    /// Resting the mouse on it shows the running task and its time (see `showTaskWhileHovered`).
-    /// Clicking it focuses the panel, which opens it.
-    private var collapsedPill: some View {
-        let runningTask = store.alphabetical.first { $0.startedAt != nil }
+    /// The panel while it isn't in use: a black strip at the top middle of the screen that hugs the notch.
+    /// The current task's name sits left of the notch and its time right of it. Clicking it opens a small editor below.
+    private var island: some View {
+        let current = store.currentTask
+        let isOpen = ui.isIslandOpen
+        return Group {
+            if isOpen { islandEditor(current) } else { islandStrip(current) }
+        }
+        .background(Color.black, in: UnevenRoundedRectangle(bottomLeadingRadius: isOpen ? 28 : 16,
+                                                            bottomTrailingRadius: isOpen ? 28 : 16, style: .continuous))
+        // Ideal size, not the window's: the window is resized to fit this, so it can't size this.
+        .fixedSize()
+        // Waits a turn before resizing, since resizing the window mid-layout can make layout loop forever.
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { islandSize in
+            DispatchQueue.main.async { [ui] in
+                guard ui.isShowingIsland else { return }
+                (NSApp.windows.first { $0 is FloatingPanel } as? FloatingPanel)?.showAsIsland(contentSize: islandSize)
+            }
+        }
+        .ignoresSafeArea()
+        .foregroundStyle(.white)
+        .fontDesign(.rounded)
+        .environment(\.colorScheme, .dark)
+    }
+
+    /// The closed island. The middle is left empty for the notch, or kept small on a screen without one.
+    private func islandStrip(_ current: TaskItem?) -> some View {
+        let isRunning = current?.startedAt != nil
         let openCardCount = store.tasks.filter(\.showsAsCard).count
-        let fireBackground = [Color(hex: 0x3A1F14), Color(hex: 0x1A0F0C)]
-        let icon = Group {
-            if runningTask != nil {
+        let sideWidth: CGFloat = 170
+        return Button { openIsland() } label: {
+            HStack(spacing: 0) {
+                HStack(spacing: 7) {
+                    if isRunning {
+                        FlickeringFire(scale: 0.5)
+                    } else {
+                        Circle().fill(Color(hex: 0xFFD43B)).frame(width: 12, height: 12)
+                    }
+                    Text(current?.title ?? "Nothing running").font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                }
+                .frame(width: sideWidth, alignment: .leading)
+                Color.clear.frame(width: max(ui.islandNotchWidth, 12))
+                HStack(spacing: 6) {
+                    if openCardCount > 1 {
+                        Text("\(openCardCount)").font(.system(size: 10, weight: .heavy))
+                            .frame(minWidth: 16, minHeight: 16).background(Circle().fill(Color(hex: 0xE5383B)))
+                    }
+                    if let current { islandClock(current, size: 13) }
+                }
+                .frame(width: sideWidth, alignment: .trailing)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: ui.islandStripHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(Pressable())
+    }
+
+    /// The open island: rename the current task, pause or finish it, or switch to another one.
+    /// Return or clicking another window saves the name, and Escape closes without saving.
+    private func islandEditor(_ current: TaskItem?) -> some View {
+        let others = store.alphabetical.filter { $0.doneMinutes == nil && $0.id != current?.id }
+        return VStack(alignment: .leading, spacing: 12) {
+            if let current {
+                let isRunning = current.startedAt != nil
+                HStack(spacing: 12) {
+                    taskIcon(isRunning: isRunning)
+                    TextField("Task name", text: $ui.islandTitleDraft).textFieldStyle(.plain)
+                        .font(.system(size: 16, weight: .semibold))
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .focused($islandFieldFocused)
+                        .onAppear { islandFieldFocused = true }
+                        .onSubmit { ui.closeIsland(saving: true, in: store) }
+                        .onExitCommand { ui.closeIsland(saving: false, in: store) }
+                }
+                HStack(spacing: 8) {
+                    islandClock(current, size: 34)
+                    if !isRunning { Text("paused").font(.callout).foregroundStyle(.secondary) }
+                    Spacer()
+                    islandButton(isRunning ? "pause.fill" : "play.fill", help: isRunning ? "Pause" : "Resume",
+                                 fill: Color(white: 0.16)) {
+                        isRunning ? store.pause(current.id, keepOnCard: true) : store.start(current.id)
+                    }
+                    islandButton("checkmark", help: "Mark done", fill: Color(hex: 0x2F6B3A)) {
+                        saveIslandDraftThen { store.complete(current.id) }
+                    }
+                }
+            }
+            if !others.isEmpty {
+                Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
+                Text(current == nil ? "START" : "SWITCH TO").font(.caption2.bold()).tracking(0.8).foregroundStyle(.secondary)
+                ForEach(others.prefix(4)) { task in
+                    Button { saveIslandDraftThen { store.start(task.id) } } label: {
+                        HStack {
+                            Text(task.title).lineLimit(1)
+                            Spacer()
+                            Image(systemName: "play.fill").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .font(.callout)
+                        .padding(.horizontal, 8).frame(height: 30)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(Pressable())
+                }
+            }
+            HStack {
+                Spacer()
+                Button { showFullPanel() } label: {
+                    Text("All tasks").font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(.white.opacity(0.1), in: Capsule())
+                }
+                .buttonStyle(Pressable())
+            }
+        }
+        .padding(.top, ui.islandStripHeight + 10)
+        .padding([.horizontal, .bottom], 20)
+        .frame(width: 440, alignment: .leading)
+    }
+
+    /// The task's time so far, ticking every second. Orange while it runs, yellow while paused.
+    private func islandClock(_ task: TaskItem, size: CGFloat) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            Text(clock(task.elapsed(at: context.date)))
+                .font(.system(size: size, weight: .semibold)).monospacedDigit()
+                .foregroundStyle(Color(hex: task.startedAt != nil ? 0xFF9E45 : 0xFFD43B))
+        }
+    }
+
+    /// A flickering fire on a dark disc while a task runs, or a glowing HDR yellow pause icon while it's paused.
+    private func taskIcon(isRunning: Bool) -> some View {
+        Group {
+            if isRunning {
                 FlickeringFire()
             } else {
                 Image(systemName: "pause.fill").font(.system(size: 15, weight: .bold))
@@ -427,69 +595,41 @@ struct ContentView: View {
         }
         .frame(width: 40, height: 40)
         .background {
-            if runningTask == nil {
-                HDRDisc()
+            if isRunning {
+                Circle().fill(LinearGradient(colors: [Color(hex: 0x3A1F14), Color(hex: 0x1A0F0C)],
+                                             startPoint: .top, endPoint: .bottom))
             } else {
-                Circle().fill(LinearGradient(colors: fireBackground, startPoint: .top, endPoint: .bottom))
+                HDRDisc()
             }
         }
-        return Button {
-            NSApp.windows.first { $0 is FloatingPanel }?.makeKey()
-        } label: {
-            HStack(spacing: 8) {
-                if ui.isHoveringPill && ui.hoverLabelOnLeft { hoverLabel(runningTask) }
-                icon
-                if ui.isHoveringPill && !ui.hoverLabelOnLeft { hoverLabel(runningTask) }
-            }
-            .background {
-                if ui.isHoveringPill {
-                    Capsule().fill(LinearGradient(colors: ui.theme.background, startPoint: .top, endPoint: .bottom))
-                }
-            }
-            // Ideal size, not the window's: the window is resized to fit this, so it can't size this.
-            .fixedSize()
-        }
-        .buttonStyle(Pressable())
-        .padding(4)
-        // Drawn over the padding so the badge stays inside the small window.
-        .overlay(alignment: .topTrailing) {
-            if runningTask != nil && openCardCount > 1 && !ui.isHoveringPill {
-                Text("\(openCardCount)").font(.system(size: 10, weight: .heavy, design: .rounded)).foregroundStyle(.white)
-                    .frame(minWidth: 16, minHeight: 16)
-                    .background(Circle().fill(Color(hex: 0xE5383B)))
-                    .allowsHitTesting(false)
-            }
-        }
-        // Waits a turn before resizing, since resizing the window mid-layout can make layout loop forever.
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { pillSize in
-            DispatchQueue.main.async { [ui] in
-                guard ui.isCollapsedToPill else { return }
-                (NSApp.windows.first { $0 is FloatingPanel } as? FloatingPanel)?.collapse(toContentSize: pillSize)
-            }
-        }
-        // Measured before this, so the window isn't made taller by the hidden title bar's height.
-        .ignoresSafeArea()
-        .environment(\.colorScheme, ui.theme.isDark ? .dark : .light)
     }
 
-    /// The running task's name and its time so far, shown beside the pill's icon while the mouse rests on it.
-    /// Long names are cut short so the pill stays small.
-    private func hoverLabel(_ runningTask: TaskItem?) -> some View {
-        let title = runningTask?.title ?? "Nothing running"
-        let shortTitle = title.count > 32 ? title.prefix(31) + "…" : title
-        let alignment: HorizontalAlignment = ui.hoverLabelOnLeft ? .trailing : .leading
-        return VStack(alignment: alignment, spacing: 1) {
-            Text(shortTitle).font(.callout.weight(.semibold)).lineLimit(1)
-            if let runningTask {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(clock(runningTask.elapsed(at: context.date)))
-                        .font(.caption.weight(.medium)).monospacedDigit().opacity(0.8)
-                }
-            }
+    private func islandButton(_ symbol: String, help: String, fill: Color, action: @escaping () -> Void) -> some View {
+        Button { act(action) } label: {
+            Image(systemName: symbol).font(.system(size: 15, weight: .bold))
+                .frame(width: 44, height: 44).background(fill, in: Circle())
         }
-        .padding(ui.hoverLabelOnLeft ? .leading : .trailing, 14)
-        .foregroundStyle(.primary)
-        .fontDesign(.rounded)
+        .buttonStyle(Pressable())
+        .help(help)
+    }
+
+    /// Clicking the closed island opens the editor and focuses the panel so the name can be typed into.
+    private func openIsland() {
+        ui.openIsland(for: store)
+        NSApp.windows.first { $0 is FloatingPanel }?.makeKey()
+    }
+
+    /// Saves a typed name before a change that moves to another task, then closes the island.
+    private func saveIslandDraftThen(_ change: () -> Void) {
+        ui.closeIsland(saving: true, in: store)
+        act(change)
+    }
+
+    /// Leaves the island and grows back into the full panel where it was before.
+    private func showFullPanel() {
+        ui.closeIsland(saving: true, in: store)
+        ui.isShowingIsland = false
+        (NSApp.windows.first { $0 is FloatingPanel } as? FloatingPanel)?.expand()
     }
 
     @ViewBuilder private var fullPanel: some View {
@@ -782,23 +922,6 @@ final class DragHandleView: NSView {
     }
 }
 
-/// Reports when the mouse enters or leaves the window. It never takes clicks, so everything under it still works.
-final class HoverWatcherView: NSView {
-    var onHoverChange: (_ mouseEntered: Bool) -> Void = { _ in }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                       owner: self))
-    }
-
-    override func mouseEntered(with event: NSEvent) { onHoverChange(true) }
-    override func mouseExited(with event: NSEvent) { onHoverChange(false) }
-}
-
 /// Puts a `DragHandleView` behind SwiftUI content.
 struct DragHandle: NSViewRepresentable {
     func makeNSView(context: Context) -> DragHandleView { DragHandleView() }
@@ -809,7 +932,7 @@ struct DragHandle: NSViewRepresentable {
 /// Clicking it does not pull focus away from the app you are working in.
 final class FloatingPanel: NSPanel {
     private var fittedHeight: CGFloat?
-    /// The full panel's frame, kept while the panel is shrunk to a pill so it can grow back to the same spot.
+    /// The full panel's frame, kept while the panel is shrunk to the island so it can grow back to the same spot.
     private var frameBeforeCollapse: NSRect?
     private var growAnimationRunning = false
 
@@ -841,7 +964,8 @@ final class FloatingPanel: NSPanel {
     /// AppKit normally pushes a window up out of the Dock's strip when it reopens. Using our own rule instead
     /// keeps the panel in a bottom corner it was snapped to, while still keeping the header reachable.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        keepingHeaderOnScreen(frameRect)
+        // The island sits over the menu bar on purpose, so it's left where it is.
+        frameBeforeCollapse == nil ? keepingHeaderOnScreen(frameRect) : frameRect
     }
 
     /// Moves `rect` just enough that its header can still be grabbed: the top edge stays below the menu bar,
@@ -868,27 +992,33 @@ final class FloatingPanel: NSPanel {
         setFrame(keepingHeaderOnScreen(NSRect(x: frame.minX, y: originY, width: frame.width, height: height)), display: true)
     }
 
-    /// Shrinks the panel to fit the pill, pinned to whichever corner of the full panel is nearest a screen edge.
-    /// Called again when the pill changes size. The saved frame stays the full one, so a restart doesn't open as a pill.
-    func collapse(toContentSize contentSize: NSSize) {
-        guard let area = screen?.visibleFrame else { return }
+    /// The screen the full panel is on, which is where the island shows.
+    var fullPanelScreen: NSScreen? {
         let full = frameBeforeCollapse ?? frame
-        if frameBeforeCollapse == nil {
-            frameBeforeCollapse = full
-            setFrameAutosaveName("")
-        }
-        // The content fills the whole window, title bar included, so the window is exactly the pill's size.
-        let pillSize = contentSize
-        let x = full.midX > area.midX ? full.maxX - pillSize.width : full.minX
-        let y = full.midY < area.midY ? full.minY : full.maxY - pillSize.height
-        setFrame(NSRect(origin: NSPoint(x: x, y: y), size: pillSize), display: true)
+        return NSScreen.screens.first { $0.frame.contains(NSPoint(x: full.midX, y: full.maxY - 1)) } ?? screen ?? NSScreen.main
     }
 
-    /// Grows the pill back into the full panel where it was before, with a quick ease-out.
+    /// Shrinks the panel to the island: centered at the very top of the screen, over the menu bar and the notch.
+    /// Called again when the island changes size. The saved frame stays the full one, so a restart doesn't open as the island.
+    func showAsIsland(contentSize: NSSize) {
+        guard let area = fullPanelScreen?.frame else { return }
+        if frameBeforeCollapse == nil {
+            frameBeforeCollapse = frame
+            setFrameAutosaveName("")
+            // The floating level sits under the menu bar, which would hide the island.
+            level = .statusBar
+        }
+        // The content fills the whole window, title bar included, so the window is exactly the island's size.
+        let origin = NSPoint(x: area.midX - contentSize.width / 2, y: area.maxY - contentSize.height)
+        setFrame(NSRect(origin: origin, size: contentSize), display: true)
+    }
+
+    /// Grows the island back into the full panel where it was before, with a quick ease-out.
     /// Height fitting waits until the grow is done, so it can't cut the animation short.
     func expand() {
         guard let full = frameBeforeCollapse else { return }
         frameBeforeCollapse = nil
+        level = .floating
         growAnimationRunning = true
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.22
@@ -948,7 +1078,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hosting = NSHostingView(rootView: ContentView(store: store, ui: ui))
         // Let the user drag the window to any size instead of snapping it to the content's size.
         hosting.sizingOptions = [.minSize]
-        // The title bar is hidden, so its safe area would only add empty space, which made the pill window too tall.
+        // The title bar is hidden, so its safe area would only add empty space, which made the island window too tall.
         hosting.safeAreaRegions = []
         let panel = FloatingPanel(content: hosting)
         panel.orderFrontRegardless()
@@ -957,50 +1087,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { ui.fitPanelToList() }
         addMenuBarItem()
         registerToggleHotKey()
-        collapseToPillWhenUnfocused(panel, ui: ui)
-        showTaskWhileHovered(panel, hosting: hosting, ui: ui)
+        showIslandWhenUnfocused(panel, ui: ui, store: store)
         let workspaceEvents = NSWorkspace.shared.notificationCenter
         for sleepEvent in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
             workspaceEvents.addObserver(self, selector: #selector(pauseAllForSleep), name: sleepEvent, object: nil)
         }
     }
 
-    /// Shows the full panel while it's the focused window, and a small pill once you click into another window.
-    /// The pill shrinks the window itself once SwiftUI has measured it. It starts as a pill, since it starts unfocused.
-    @MainActor private func collapseToPillWhenUnfocused(_ panel: FloatingPanel, ui: PanelState) {
+    /// Shrinks the panel to the closed island once you click into another window, saving any name typed into it.
+    /// Focusing the panel while it's the island opens the island's editor; only "All tasks" brings back the full panel.
+    /// It starts as the island, since it starts unfocused.
+    @MainActor private func showIslandWhenUnfocused(_ panel: FloatingPanel, ui: PanelState, store: TaskStore) {
         let events = NotificationCenter.default
         events.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { _ in
-            MainActor.assumeIsolated { ui.isCollapsedToPill = true }
+            MainActor.assumeIsolated {
+                ui.closeIsland(saving: true, in: store)
+                ui.measureIsland(on: panel.fullPanelScreen)
+                ui.isShowingIsland = true
+            }
         }
         events.addObserver(forName: NSWindow.didBecomeKeyNotification, object: panel, queue: .main) { _ in
-            MainActor.assumeIsolated {
-                panel.expand()
-                ui.isHoveringPill = false
-                ui.isCollapsedToPill = false
-            }
+            MainActor.assumeIsolated { if ui.isShowingIsland { ui.openIsland(for: store) } }
         }
-        ui.isCollapsedToPill = true
-    }
-
-    /// While the mouse rests on the pill, shows the running task and how long it's run, without opening the panel
-    /// or taking keyboard focus. Short waits stop a mouse that's just passing by from setting it off.
-    @MainActor private func showTaskWhileHovered(_ panel: FloatingPanel, hosting: NSView, ui: PanelState) {
-        let watcher = HoverWatcherView(frame: hosting.bounds)
-        watcher.autoresizingMask = [.width, .height]
-        hosting.addSubview(watcher)
-        watcher.onHoverChange = { mouseEntered in
-            DispatchQueue.main.asyncAfter(deadline: .now() + (mouseEntered ? 0.25 : 0.15)) {
-                MainActor.assumeIsolated {
-                    let mouseStillInside = panel.frame.contains(NSEvent.mouseLocation)
-                    if mouseEntered, mouseStillInside, ui.isCollapsedToPill {
-                        ui.hoverLabelOnLeft = panel.frame.midX > (panel.screen?.visibleFrame.midX ?? 0)
-                        ui.isHoveringPill = true
-                    } else if !mouseEntered, !mouseStillInside {
-                        ui.isHoveringPill = false
-                    }
-                }
-            }
-        }
+        ui.measureIsland(on: panel.fullPanelScreen)
+        ui.isShowingIsland = true
     }
 
     /// Pauses every running task when the display or the whole Mac goes to sleep, so idle time isn't counted.
