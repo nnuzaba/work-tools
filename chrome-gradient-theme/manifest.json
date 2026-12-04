@@ -9,10 +9,26 @@
       "theme_frame_inactive": "images/frame.png"
     },
     "colors": {
-      "frame": [30, 27, 75],
-      "frame_inactive": [30, 27, 75],
-      "tab_background_text": [237, 233, 254],
-      "tab_background_text_inactive": [196, 181, 253]
+      "frame": [
+        24,
+        24,
+        27
+      ],
+      "frame_inactive": [
+        24,
+        24,
+        27
+      ],
+      "tab_background_text": [
+        244,
+        244,
+        245
+      ],
+      "tab_background_text_inactive": [
+        196,
+        196,
+        204
+      ]
     }
   }
 }

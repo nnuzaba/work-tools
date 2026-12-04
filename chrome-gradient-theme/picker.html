@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gradient Frame picker</title>
+<style>
+  :root { color-scheme: dark; font-family: -apple-system, system-ui, sans-serif; }
+  body { margin: 0; min-height: 100vh; display: flex; gap: 40px; padding: 40px;
+         box-sizing: border-box; background: #18181b; color: #e4e4e7; }
+  .tab-strip { width: 240px; height: 520px; border-radius: 12px; padding: 14px 10px;
+               box-sizing: border-box; display: flex; flex-direction: column; gap: 4px;
+               box-shadow: 0 10px 40px rgb(0 0 0 / 0.5); flex-shrink: 0; }
+  .tab { font-size: 13px; padding: 8px 10px; border-radius: 8px; white-space: nowrap;
+         overflow: hidden; text-overflow: ellipsis; }
+  .tab.selected { background: #fafafa; color: #18181b !important; }
+  .controls { display: flex; flex-direction: column; gap: 22px; max-width: 360px; }
+  h1 { font-size: 20px; margin: 0; }
+  label { display: flex; align-items: center; gap: 12px; font-size: 14px; }
+  input[type=color] { width: 56px; height: 36px; border: none; padding: 0;
+                      background: none; cursor: pointer; }
+  code { font-size: 13px; color: #a1a1aa; }
+  .presets { display: flex; flex-wrap: wrap; gap: 8px; }
+  .preset { width: 36px; height: 36px; padding: 0; border-radius: 8px; border: 2px solid transparent;
+            cursor: pointer; }
+  .preset:hover { border-color: #fafafa; }
+  .button-row { display: flex; gap: 10px; }
+  button.action { font: inherit; font-size: 14px; padding: 9px 16px; border-radius: 8px;
+                  border: 1px solid #3f3f46; background: #27272a; color: inherit;
+                  cursor: pointer; }
+  button.action.primary { background: #fafafa; color: #18181b; border-color: #fafafa; }
+  #save-status { font-size: 13px; color: #a1a1aa; line-height: 1.5; min-height: 40px; }
+</style>
+</head>
+<body>
+  <div class="tab-strip" id="tab-strip">
+    <div class="tab">PR Watch · 3 open</div>
+    <div class="tab selected">Gradient Frame picker</div>
+    <div class="tab">Inbox (12)</div>
+    <div class="tab">Pull requests · work-tools</div>
+    <div class="tab">Calendar · This week</div>
+    <div class="tab">Docs · Plan: portal submit</div>
+  </div>
+
+  <div class="controls">
+    <h1>Vertical tab gradient</h1>
+    <label><input type="color" id="top-color"> Top <code id="top-hex"></code></label>
+    <label><input type="color" id="bottom-color"> Bottom <code id="bottom-hex"></code></label>
+    <div class="presets" id="presets"></div>
+    <div class="button-row">
+      <button class="action" id="swap-button">Swap</button>
+      <button class="action primary" id="save-button">Save theme</button>
+    </div>
+    <div id="save-status"></div>
+  </div>
+
+<script>
+  const PRESET_GRADIENTS = [
+    ["#1e1b4b", "#7c3aed"], ["#0f172a", "#0ea5e9"], ["#052e16", "#22c55e"],
+    ["#431407", "#f97316"], ["#4c0519", "#ec4899"], ["#18181b", "#52525b"],
+    ["#fdf2f8", "#c4b5fd"], ["#ecfeff", "#a5f3fc"],
+  ];
+  const topColorInput = document.getElementById("top-color");
+  const bottomColorInput = document.getElementById("bottom-color");
+  const tabStrip = document.getElementById("tab-strip");
+  const saveStatus = document.getElementById("save-status");
+
+  // Same rule as pick_text_colors in make-gradient.py, so the preview matches.
+  function pickTextColor(topHex, bottomHex) {
+    const channels = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+    const [red, green, blue] = channels(topHex).map((top, i) => (top + channels(bottomHex)[i]) / 2);
+    return 0.299 * red + 0.587 * green + 0.114 * blue > 150 ? "rgb(24 24 27)" : "rgb(244 244 245)";
+  }
+
+  function renderPreview() {
+    const topHex = topColorInput.value, bottomHex = bottomColorInput.value;
+    tabStrip.style.background = `linear-gradient(${topHex}, ${bottomHex})`;
+    tabStrip.style.color = pickTextColor(topHex, bottomHex);
+    document.getElementById("top-hex").textContent = topHex;
+    document.getElementById("bottom-hex").textContent = bottomHex;
+  }
+
+  function setColors(topHex, bottomHex) {
+    topColorInput.value = topHex;
+    bottomColorInput.value = bottomHex;
+    renderPreview();
+  }
+
+  for (const [topHex, bottomHex] of PRESET_GRADIENTS) {
+    const presetButton = document.createElement("button");
+    presetButton.className = "preset";
+    presetButton.style.background = `linear-gradient(${topHex}, ${bottomHex})`;
+    presetButton.onclick = () => setColors(topHex, bottomHex);
+    document.getElementById("presets").append(presetButton);
+  }
+
+  topColorInput.oninput = bottomColorInput.oninput = renderPreview;
+  document.getElementById("swap-button").onclick = () =>
+    setColors(bottomColorInput.value, topColorInput.value);
+
+  document.getElementById("save-button").onclick = async () => {
+    saveStatus.textContent = "Saving…";
+    const response = await fetch("/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ top: topColorInput.value, bottom: bottomColorInput.value }),
+    });
+    saveStatus.textContent = response.ok
+      ? "Saved. To apply it: chrome://extensions → Load unpacked → pick this folder again."
+      : `Save failed: ${await response.text()}`;
+  };
+
+  fetch("/colors").then(response => response.json())
+    .then(savedColors => setColors(savedColors.top, savedColors.bottom))
+    .catch(() => setColors(...PRESET_GRADIENTS[0]));
+</script>
+</body>
+</html>
