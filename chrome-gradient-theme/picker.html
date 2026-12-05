@@ -28,6 +28,7 @@
                   border: 1px solid #3f3f46; background: #27272a; color: inherit;
                   cursor: pointer; }
   button.action.primary { background: #fafafa; color: #18181b; border-color: #fafafa; }
+  label.image-picker { flex-direction: column; align-items: flex-start; gap: 8px; }
   #save-status { font-size: 13px; color: #a1a1aa; line-height: 1.5; min-height: 40px; }
 </style>
 </head>
@@ -42,10 +43,12 @@
   </div>
 
   <div class="controls">
-    <h1>Vertical tab gradient</h1>
+    <h1>Vertical tab background</h1>
     <label><input type="color" id="top-color"> Top <code id="top-hex"></code></label>
     <label><input type="color" id="bottom-color"> Bottom <code id="bottom-hex"></code></label>
     <div class="presets" id="presets"></div>
+    <label class="image-picker">Or use an image (or drop one on the page):
+      <input type="file" id="image-input" accept="image/*"></label>
     <div class="button-row">
       <button class="action" id="swap-button">Swap</button>
       <button class="action primary" id="save-button">Save theme</button>
@@ -59,22 +62,28 @@
     ["#431407", "#f97316"], ["#4c0519", "#ec4899"], ["#18181b", "#52525b"],
     ["#fdf2f8", "#c4b5fd"], ["#ecfeff", "#a5f3fc"],
   ];
+  // Width of the window edge used to pick text colors for an image. Roughly a vertical tab strip.
+  const TAB_STRIP_SAMPLE_WIDTH = 300;
   const topColorInput = document.getElementById("top-color");
   const bottomColorInput = document.getElementById("bottom-color");
   const tabStrip = document.getElementById("tab-strip");
   const saveStatus = document.getElementById("save-status");
+  // Set while an uploaded image (not the gradient) is what Save will write.
+  let uploadedImage = null;
+
+  const hexToRgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
 
   // Same rule as pick_text_colors in make-gradient.py, so the preview matches.
-  function pickTextColor(topHex, bottomHex) {
-    const channels = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
-    const [red, green, blue] = channels(topHex).map((top, i) => (top + channels(bottomHex)[i]) / 2);
+  function textColorFor([red, green, blue]) {
     return 0.299 * red + 0.587 * green + 0.114 * blue > 150 ? "rgb(24 24 27)" : "rgb(244 244 245)";
   }
 
-  function renderPreview() {
+  function renderGradientPreview() {
+    uploadedImage = null;
     const topHex = topColorInput.value, bottomHex = bottomColorInput.value;
+    const averageRgb = hexToRgb(topHex).map((top, i) => (top + hexToRgb(bottomHex)[i]) / 2);
     tabStrip.style.background = `linear-gradient(${topHex}, ${bottomHex})`;
-    tabStrip.style.color = pickTextColor(topHex, bottomHex);
+    tabStrip.style.color = textColorFor(averageRgb);
     document.getElementById("top-hex").textContent = topHex;
     document.getElementById("bottom-hex").textContent = bottomHex;
   }
@@ -82,7 +91,35 @@
   function setColors(topHex, bottomHex) {
     topColorInput.value = topHex;
     bottomColorInput.value = bottomHex;
-    renderPreview();
+    renderGradientPreview();
+  }
+
+  // Chrome draws the frame image at its real size from the window's top-left corner,
+  // with no scaling. So scale the image to cover the screen, then crop the overflow.
+  async function useImageFile(imageFile) {
+    const bitmap = await createImageBitmap(imageFile);
+    const canvas = document.createElement("canvas");
+    canvas.width = screen.width;
+    canvas.height = screen.height;
+    const context = canvas.getContext("2d");
+    const coverScale = Math.max(canvas.width / bitmap.width, canvas.height / bitmap.height);
+    const drawWidth = bitmap.width * coverScale, drawHeight = bitmap.height * coverScale;
+    context.drawImage(bitmap, (canvas.width - drawWidth) / 2, (canvas.height - drawHeight) / 2,
+                      drawWidth, drawHeight);
+
+    const stripPixels = context.getImageData(0, 0, TAB_STRIP_SAMPLE_WIDTH, canvas.height).data;
+    const channelTotals = [0, 0, 0];
+    for (let i = 0; i < stripPixels.length; i += 4) {
+      for (let channel = 0; channel < 3; channel++) channelTotals[channel] += stripPixels[i + channel];
+    }
+    const averageRgb = channelTotals.map(total => total / (stripPixels.length / 4));
+
+    const dataUrl = canvas.toDataURL("image/png");
+    uploadedImage = { pngBase64: dataUrl.split(",")[1], averageRgb };
+    // Show the real-size top-left corner, which is what the tab strip will show.
+    tabStrip.style.background = `url(${dataUrl}) 0 0 / ${canvas.width}px ${canvas.height}px no-repeat`;
+    tabStrip.style.color = textColorFor(averageRgb);
+    saveStatus.textContent = `Image sized to your screen (${canvas.width}×${canvas.height}). Save to use it.`;
   }
 
   for (const [topHex, bottomHex] of PRESET_GRADIENTS) {
@@ -93,16 +130,26 @@
     document.getElementById("presets").append(presetButton);
   }
 
-  topColorInput.oninput = bottomColorInput.oninput = renderPreview;
+  topColorInput.oninput = bottomColorInput.oninput = renderGradientPreview;
   document.getElementById("swap-button").onclick = () =>
     setColors(bottomColorInput.value, topColorInput.value);
+  document.getElementById("image-input").onchange = event => useImageFile(event.target.files[0]);
+  document.body.ondragover = event => event.preventDefault();
+  document.body.ondrop = event => {
+    event.preventDefault();
+    const droppedFile = event.dataTransfer.files[0];
+    if (droppedFile?.type.startsWith("image/")) useImageFile(droppedFile);
+  };
 
   document.getElementById("save-button").onclick = async () => {
     saveStatus.textContent = "Saving…";
-    const response = await fetch("/save", {
+    const [savePath, saveBody] = uploadedImage
+      ? ["/save-image", uploadedImage]
+      : ["/save", { top: topColorInput.value, bottom: bottomColorInput.value }];
+    const response = await fetch(savePath, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ top: topColorInput.value, bottom: bottomColorInput.value }),
+      body: JSON.stringify(saveBody),
     });
     saveStatus.textContent = response.ok
       ? "Saved. To apply it: chrome://extensions → Load unpacked → pick this folder again."

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Write the gradient Chrome theme: images/frame.png plus manifest colors.
+"""Write the Chrome theme: images/frame.png (a gradient or an uploaded image) plus manifest colors.
 
 Usage:
-  python3 make-gradient.py --pick              open a color picker page
+  python3 make-gradient.py --pick              open the picker page (gradient or image)
   python3 make-gradient.py TOP_HEX BOTTOM_HEX  e.g. 1e1b4b 7c3aed
 
 Uses only the standard library, so no Pillow install is needed.
 """
+import base64
 import http.server
 import json
 import pathlib
@@ -30,6 +31,7 @@ CHROME_THEME_CACHE_PATH = THEME_DIR / "Cached Theme.pak"
 IMAGE_WIDTH = 16
 IMAGE_HEIGHT = 2400
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 HEX_COLOR_PATTERN = re.compile(r"^#?[0-9a-fA-F]{6}$")
 
 
@@ -57,43 +59,63 @@ def build_gradient_png(top_rgb, bottom_rgb):
         rows.append(b"\x00" + pixel * IMAGE_WIDTH)
     header = struct.pack(">IIBBBBB", IMAGE_WIDTH, IMAGE_HEIGHT, 8, 2, 0, 0, 0)
     return (
-        b"\x89PNG\r\n\x1a\n"
+        PNG_SIGNATURE
         + png_chunk(b"IHDR", header)
         + png_chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
         + png_chunk(b"IEND", b"")
     )
 
 
-def pick_text_colors(top_rgb, bottom_rgb):
-    """Return (active, inactive) tab text colors that read well on the gradient."""
-    average_rgb = [(top + bottom) / 2 for top, bottom in zip(top_rgb, bottom_rgb)]
-    red, green, blue = average_rgb
-    perceived_brightness = 0.299 * red + 0.587 * green + 0.114 * blue
-    if perceived_brightness > 150:
+def perceived_brightness(rgb):
+    red, green, blue = rgb
+    return 0.299 * red + 0.587 * green + 0.114 * blue
+
+
+def pick_text_colors(background_rgb):
+    """Return (active, inactive) tab text colors that read well on the background."""
+    if perceived_brightness(background_rgb) > 150:
         return [24, 24, 27], [82, 82, 91]
     return [244, 244, 245], [196, 196, 204]
 
 
-def write_theme(top_hex, bottom_hex):
-    top_rgb = parse_hex_color(top_hex)
-    bottom_rgb = parse_hex_color(bottom_hex)
+def write_frame(png_bytes, background_rgb):
+    """Write the frame image, and set the frame and tab text colors to match it."""
     CHROME_THEME_CACHE_PATH.unlink(missing_ok=True)
     FRAME_IMAGE_PATH.parent.mkdir(exist_ok=True)
-    FRAME_IMAGE_PATH.write_bytes(build_gradient_png(top_rgb, bottom_rgb))
+    FRAME_IMAGE_PATH.write_bytes(png_bytes)
 
-    active_text_rgb, inactive_text_rgb = pick_text_colors(top_rgb, bottom_rgb)
+    frame_rgb = [round(channel) for channel in background_rgb]
+    active_text_rgb, inactive_text_rgb = pick_text_colors(background_rgb)
     manifest = json.loads(MANIFEST_PATH.read_text())
     manifest["theme"]["colors"].update({
-        "frame": list(top_rgb),
-        "frame_inactive": list(top_rgb),
+        "frame": frame_rgb,
+        "frame_inactive": frame_rgb,
         "tab_background_text": active_text_rgb,
         "tab_background_text_inactive": inactive_text_rgb,
     })
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n")
 
+
+def write_theme(top_hex, bottom_hex):
+    top_rgb = parse_hex_color(top_hex)
+    bottom_rgb = parse_hex_color(bottom_hex)
+    average_rgb = [(top + bottom) / 2 for top, bottom in zip(top_rgb, bottom_rgb)]
+    write_frame(build_gradient_png(top_rgb, bottom_rgb), average_rgb)
+
     saved_colors = {"top": "#" + top_hex.lstrip("#"), "bottom": "#" + bottom_hex.lstrip("#")}
     SAVED_COLORS_PATH.write_text(json.dumps(saved_colors, indent=2) + "\n")
     print(f"wrote theme ({saved_colors['top']} -> {saved_colors['bottom']})")
+
+
+def write_image_theme(png_base64, average_rgb):
+    """Save a PNG the picker page already sized to the screen."""
+    png_bytes = base64.b64decode(png_base64, validate=True)
+    if not png_bytes.startswith(PNG_SIGNATURE):
+        raise ValueError("image is not a PNG")
+    if len(average_rgb) != 3 or not all(0 <= channel <= 255 for channel in average_rgb):
+        raise ValueError(f"bad average color: {average_rgb!r}")
+    write_frame(png_bytes, average_rgb)
+    print(f"wrote image theme ({len(png_bytes) // 1024} KB)")
 
 
 class PickerRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -115,14 +137,17 @@ class PickerRequestHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         # Only the picker page itself may save, not some other site in the browser.
         own_origin = f"http://127.0.0.1:{self.server.server_port}"
-        if self.path != "/save" or self.headers.get("Origin") != own_origin:
+        if self.path not in ("/save", "/save-image") or self.headers.get("Origin") != own_origin:
             self.send_body(403, "text/plain", b"forbidden")
             return
         request_length = int(self.headers.get("Content-Length", 0))
         try:
-            picked_colors = json.loads(self.rfile.read(request_length))
-            write_theme(picked_colors["top"], picked_colors["bottom"])
-        except (ValueError, KeyError) as error:
+            request_body = json.loads(self.rfile.read(request_length))
+            if self.path == "/save":
+                write_theme(request_body["top"], request_body["bottom"])
+            else:
+                write_image_theme(request_body["pngBase64"], request_body["averageRgb"])
+        except (ValueError, KeyError, TypeError) as error:
             self.send_body(400, "text/plain", str(error).encode())
             return
         self.send_body(200, "application/json", b'{"saved": true}')

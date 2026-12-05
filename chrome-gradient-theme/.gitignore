@@ -1,2 +1,5 @@
 # Chrome writes this cache next to an unpacked theme.
 Cached Theme.pak
+# Personal pick, may be an uploaded photo. Keep it out of this public repo.
+# Run make-gradient.py once after cloning to create it.
+images/frame.png
