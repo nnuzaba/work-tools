@@ -10,14 +10,14 @@
     },
     "colors": {
       "frame": [
-        24,
-        24,
-        27
+        204,
+        34,
+        15
       ],
       "frame_inactive": [
-        24,
-        24,
-        27
+        204,
+        34,
+        15
       ],
       "tab_background_text": [
         244,
