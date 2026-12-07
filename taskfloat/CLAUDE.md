@@ -13,9 +13,10 @@ A floating always-on-top task timer. The whole app is one file, `TaskFloat.swift
 ## How the panel behaves
 
 - It's an `NSPanel` with `.nonactivatingPanel`: it can be the key window while another app stays frontmost.
-- **It's one black island at the top middle of the screen**, over the menu bar, hugging the notch. It goes on the screen with a notch, or else the main screen. The window is borderless (so the top corners stay square) at the `.statusBar` level (the floating level sits under the menu bar). Set the level after `isFloatingPanel`, which resets it.
+- **It's one island at the top middle of the screen**, black while a task runs and bright yellow while nothing runs, over the menu bar, hugging the notch. It goes on the screen with a notch, or else the main screen. The window is borderless (so the top corners stay square) at the `.statusBar` level (the floating level sits under the menu bar). Set the level after `isFloatingPanel`, which resets it.
 - **Closed**, when the panel isn't the key window, it's a strip: the current task's name left of the notch, its time right of it. On a screen with no notch the middle gap shrinks to 12pt.
 - **Open**, once clicked (the panel becomes key), the full panel drops down from it. Clicking another window closes it again. There are no themes, no dragging and no saved frame: the window is always exactly its SwiftUI content's size, placed by `place(contentSize:)`. The task list grows until it would run off the screen, then scrolls.
+- **Confetti** pops out of the island at every whole 5 minutes on the running task's clock (`ConfettiCannon`), in a click-through window that's only up during the burst. One one-shot timer is set again on every task change, so nothing ticks while idle.
 
 ## Gotchas
 
@@ -28,6 +29,8 @@ A floating always-on-top task timer. The whole app is one file, `TaskFloat.swift
 ## Checking a change without touching the user's screen
 
 - `screencapture -o -l <windowID> out.png` grabs just the TaskFloat window. Get the ID from `CGWindowListCopyWindowInfo`, filtered by owner name `TaskFloat`.
+- `open -g TaskFloat.app --args --confetti-now` fires a burst a second after launch.
+- To see the app with an empty list without touching the user's tasks, run the binary with `CFFIXED_USER_HOME=<empty folder>`.
 - Window bounds from `CGWindowListCopyWindowInfo` can lag for a few seconds after a resize, so check the screenshot size too.
 
 ## History

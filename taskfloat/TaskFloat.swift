@@ -310,75 +310,70 @@ struct FlickeringFire: NSViewRepresentable {
     func updateNSView(_ view: FireView, context: Context) {}
 }
 
-/// A round yellow-to-orange disc that glows brighter than normal white on an HDR screen, so the paused icon is hard to miss.
-/// It uses colors tagged with extra brightness ("headroom") and asks Core Animation to show them in high dynamic range.
-/// On a screen without HDR the colors are clipped to the normal range and it looks like a plain yellow circle.
-final class HDRDiscView: NSView {
-    /// How many times brighter than SDR white the brightest part may get. The screen's own limit caps it.
-    private static let headroom: Float = 4
+/// How much time on the running task's clock between confetti bursts.
+let confettiInterval: TimeInterval = 5 * 60
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        let disc = CAGradientLayer()
-        disc.frame = bounds
-        disc.cornerRadius = bounds.width / 2
-        disc.masksToBounds = true
-        // Layer y runs upward, so the brighter yellow starts at the top.
-        disc.startPoint = CGPoint(x: 0.5, y: 1)
-        disc.endPoint = CGPoint(x: 0.5, y: 0)
-        let brightColors = [Self.hdrColor(hex: 0xFFD43B, brightness: 4), Self.hdrColor(hex: 0xFF9F1C, brightness: 2.5)]
-        let dimColors = [Self.hdrColor(hex: 0xFFD43B, brightness: 1), Self.hdrColor(hex: 0xFF9F1C, brightness: 1)]
-        disc.colors = brightColors
-        disc.preferredDynamicRange = .high
-        layer?.addSublayer(disc)
-        addBreathingPulse(to: disc, dimColors: dimColors, brightColors: brightColors)
+/// Throws a short burst of confetti out of the island. The pieces fly in a clear, click-through window that
+/// covers the island's screen and is only on screen during the burst. Core Animation moves the pieces on its own.
+@MainActor
+final class ConfettiCannon {
+    private let window: NSWindow
+
+    init() {
+        window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.ignoresMouseEvents = true
+        window.isReleasedWhenClosed = false
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let view = NSView()
+        view.wantsLayer = true
+        window.contentView = view
     }
 
-    /// Makes the disc slowly shrink and dim, then grow and brighten, forever, so it catches the eye on any screen.
-    /// Core Animation runs it on its own, so it costs the app no CPU.
-    private func addBreathingPulse(to disc: CAGradientLayer, dimColors: [CGColor], brightColors: [CGColor]) {
-        let shrink = CABasicAnimation(keyPath: "transform.scale")
-        shrink.fromValue = 0.86
-        shrink.toValue = 1.0
-        let brighten = CABasicAnimation(keyPath: "colors")
-        brighten.fromValue = dimColors
-        brighten.toValue = brightColors
-        let breath = CAAnimationGroup()
-        breath.animations = [shrink, brighten]
-        breath.duration = 1.1
-        breath.autoreverses = true
-        breath.repeatCount = .infinity
-        breath.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        breath.isRemovedOnCompletion = false
-        breath.preferredFrameRateRange = iconAnimationFrameRate
-        disc.add(breath, forKey: "breath")
-    }
-
-    required init?(coder: NSCoder) { fatalError("HDRDiscView is only made in code") }
-
-    /// Turns an sRGB hex color into linear light, multiplies it by `brightness`, and tags it with the headroom.
-    private static func hdrColor(hex: UInt32, brightness: CGFloat) -> CGColor {
-        func linear(_ byte: UInt32) -> CGFloat {
-            let value = CGFloat(byte & 0xFF) / 255
-            return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+    /// Pops confetti out of the bottom edge of `island` (a window frame). The pieces fly out, then fall and fade.
+    func burst(from island: NSRect) {
+        guard let screen = islandScreen()?.frame, let canvas = window.contentView?.layer else { return }
+        window.setFrame(screen, display: false)
+        let emitter = CAEmitterLayer()
+        emitter.emitterShape = .line
+        emitter.emitterPosition = CGPoint(x: island.midX - screen.minX, y: island.minY - screen.minY)
+        emitter.emitterSize = CGSize(width: island.width * 0.8, height: 1)
+        emitter.beginTime = CACurrentMediaTime()
+        emitter.emitterCells = cardGradients.joined().map(Self.piece)
+        canvas.addSublayer(emitter)
+        window.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { emitter.birthRate = 0 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            emitter.removeFromSuperlayer()
+            if canvas.sublayers?.isEmpty ?? true { self?.window.orderOut(nil) }
         }
-        let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-        return CGColor(headroom: headroom, colorSpace: space, red: linear(hex >> 16) * brightness,
-                       green: linear(hex >> 8) * brightness, blue: linear(hex) * brightness, alpha: 1)!
     }
-}
 
-/// Puts an `HDRDiscView` into SwiftUI, `size` points across.
-struct HDRDisc: NSViewRepresentable {
-    var size: CGFloat = 40
-
-    func makeNSView(context: Context) -> HDRDiscView { HDRDiscView(frame: NSRect(x: 0, y: 0, width: size, height: size)) }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: HDRDiscView, context: Context) -> CGSize? {
-        CGSize(width: size, height: size)
+    /// One kind of confetti piece: a small spinning rectangle in `color` that falls under gravity.
+    private static func piece(_ color: Color) -> CAEmitterCell {
+        let cell = CAEmitterCell()
+        cell.contents = NSImage(size: NSSize(width: 8, height: 4), flipped: false) { rect in
+            NSColor(color).setFill()
+            rect.fill()
+            return true
+        }.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        cell.birthRate = 30
+        cell.lifetime = 4.5
+        cell.velocity = 420
+        cell.velocityRange = 200
+        cell.emissionRange = .pi * 2
+        // Layer y runs upward, so negative is down.
+        cell.yAcceleration = -650
+        cell.spin = 4
+        cell.spinRange = 8
+        cell.scale = 1.2
+        cell.scaleRange = 0.5
+        cell.alphaSpeed = -0.2
+        return cell
     }
-    func updateNSView(_ view: HDRDiscView, context: Context) {}
 }
 
 /// Running tasks get big colorful cards. Up next and Done fold away under tappable headers.
@@ -387,14 +382,16 @@ struct ContentView: View {
     @ObservedObject var ui: PanelState
     @FocusState private var renameFieldFocused: Bool
 
-    /// The whole app lives in one black island at the top middle of the screen, hugging the notch.
+    /// The whole app lives in one island at the top middle of the screen, hugging the notch.
     /// Closed, it's a strip with the current task's name and time. Clicked, the full panel drops down from it.
+    /// It's black while a task runs, and bright yellow while nothing runs, to nag you to start something.
     var body: some View {
         let cornerRadius: CGFloat = ui.isPanelOpen ? 28 : 16
+        let isIdle = !store.tasks.contains { $0.startedAt != nil }
         Group {
             if ui.isPanelOpen { fullPanel } else { islandStrip(store.currentTask) }
         }
-        .background(Color.black, in: UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius,
+        .background(isIdle ? Color(hex: 0xFFD43B) : Color.black, in: UnevenRoundedRectangle(bottomLeadingRadius: cornerRadius,
                                                             bottomTrailingRadius: cornerRadius, style: .continuous))
         // Ideal size, not the window's: the window is resized to fit this, so it can't size this.
         .fixedSize()
@@ -406,7 +403,7 @@ struct ContentView: View {
         }
         .ignoresSafeArea()
         .fontDesign(.rounded)
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, isIdle ? .light : .dark)
     }
 
     /// The closed island. The middle is left empty for the notch, or kept small on a screen without one.
@@ -417,7 +414,7 @@ struct ContentView: View {
         return Button { openPanel() } label: {
             HStack(spacing: 0) {
                 HStack(spacing: 7) {
-                    if isRunning { FlickeringFire(scale: 0.5) } else { HDRDisc(size: 14) }
+                    if isRunning { FlickeringFire(scale: 0.5) } else { Image(systemName: "pause.circle.fill").font(.system(size: 14)) }
                     Text(current?.title ?? "Nothing running").font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 }
                 .frame(width: sideWidth, alignment: .leading)
@@ -438,12 +435,12 @@ struct ContentView: View {
         .buttonStyle(Pressable())
     }
 
-    /// The task's time so far, ticking every second. Orange while it runs, yellow while paused.
+    /// The task's time so far, ticking every second. Orange while it runs, plain text color while paused.
     private func islandClock(_ task: TaskItem, size: CGFloat) -> some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             Text(clock(task.elapsed(at: context.date)))
                 .font(.system(size: size, weight: .semibold)).monospacedDigit()
-                .foregroundStyle(Color(hex: task.startedAt != nil ? 0xFF9E45 : 0xFFD43B))
+                .foregroundStyle(task.startedAt != nil ? Color(hex: 0xFF9E45) : Color.primary)
         }
     }
 
@@ -744,6 +741,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var store: TaskStore?
     private var menuBarItem: NSStatusItem?
     private var toggleHotKey: EventHotKeyRef?
+    private var confetti: ConfettiCannon?
+    private var confettiTimer: Timer?
+    private var tasksWatcher: AnyCancellable?
 
     static func main() {
         let app = NSApplication.shared
@@ -769,6 +769,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerToggleHotKey()
         showIslandWhenUnfocused(panel, ui: ui)
         followScreenChanges(panel, ui: ui)
+        let confetti = ConfettiCannon()
+        self.confetti = confetti
+        tasksWatcher = store.$tasks.sink { [weak self] tasks in self?.scheduleConfetti(for: tasks) }
+        if CommandLine.arguments.contains("--confetti-now") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { confetti.burst(from: panel.frame) }
+        }
         let workspaceEvents = NSWorkspace.shared.notificationCenter
         for sleepEvent in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
             workspaceEvents.addObserver(self, selector: #selector(pauseAllForSleep), name: sleepEvent, object: nil)
@@ -801,6 +807,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ui.measureIsland(on: islandScreen())
                 // Next turn, so a size change from the new measurements has settled first.
                 DispatchQueue.main.async { panel.place(contentSize: panel.frame.size) }
+            }
+        }
+    }
+
+    /// Sets a one-shot timer for the next whole `confettiInterval` on the running task's clock, so confetti
+    /// lands at 0:05:00, 0:10:00 and so on. Any change to the tasks sets it again; with nothing running, there's none.
+    private func scheduleConfetti(for tasks: [TaskItem]) {
+        confettiTimer?.invalidate()
+        guard let running = tasks.first(where: { $0.startedAt != nil }) else { return }
+        let wait = confettiInterval - running.elapsed(at: Date()).truncatingRemainder(dividingBy: confettiInterval)
+        confettiTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let panel = self.panel, let store = self.store else { return }
+                if panel.isVisible { self.confetti?.burst(from: panel.frame) }
+                self.scheduleConfetti(for: store.tasks)
             }
         }
     }
