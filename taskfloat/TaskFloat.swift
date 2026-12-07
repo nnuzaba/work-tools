@@ -768,6 +768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addMenuBarItem()
         registerToggleHotKey()
         showIslandWhenUnfocused(panel, ui: ui)
+        followScreenChanges(panel, ui: ui)
         let workspaceEvents = NSWorkspace.shared.notificationCenter
         for sleepEvent in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
             workspaceEvents.addObserver(self, selector: #selector(pauseAllForSleep), name: sleepEvent, object: nil)
@@ -789,6 +790,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         ui.measureIsland(on: islandScreen())
         ui.isPanelOpen = false
+    }
+
+    /// Moves the island back to the notch when a monitor is plugged in, unplugged or rearranged.
+    /// Without this, unplugging the monitor the island sat on leaves it off every screen.
+    @MainActor private func followScreenChanges(_ panel: FloatingPanel, ui: PanelState) {
+        let events = NotificationCenter.default
+        events.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                ui.measureIsland(on: islandScreen())
+                // Next turn, so a size change from the new measurements has settled first.
+                DispatchQueue.main.async { panel.place(contentSize: panel.frame.size) }
+            }
+        }
     }
 
     /// Pauses every running task when the display or the whole Mac goes to sleep, so idle time isn't counted.
