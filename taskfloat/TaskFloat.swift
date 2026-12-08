@@ -119,6 +119,22 @@ final class TaskStore: ObservableObject {
         tasks.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 
+    /// Tasks waiting in Up next, in the order the user put them. New tasks go to the bottom.
+    var upNext: [TaskItem] { tasks.filter(Self.isUpNext) }
+
+    private static func isUpNext(_ task: TaskItem) -> Bool { !task.showsAsCard && task.doneMinutes == nil }
+
+    /// Moves a task to `position` in Up next (0 is the top). Cards and done tasks don't move.
+    func moveInUpNext(_ id: UUID, to position: Int) {
+        var queue = upNext
+        guard let from = queue.firstIndex(where: { $0.id == id }) else { return }
+        let task = queue.remove(at: from)
+        queue.insert(task, at: min(max(position, 0), queue.count))
+        // Refill the slots Up next tasks held in `tasks` with the new order, in one change so it saves once.
+        var reordered = queue.makeIterator()
+        tasks = tasks.map { Self.isUpNext($0) ? reordered.next()! : $0 }
+    }
+
     func delete(_ id: UUID) { tasks.removeAll { $0.id == id } }
 
     /// The running task, or else a paused task whose card is still up.
@@ -186,6 +202,8 @@ final class PanelState: ObservableObject {
     @Published var showDone = false
     @Published var renamingTaskID: UUID?
     @Published var renameDraft = ""
+    /// The Up next row a dragged task is hovering over, so that row can show where the task will land.
+    @Published var upNextDropTargetID: UUID?
     /// True while the full panel is dropped down from the island. False while it's the closed strip.
     @Published var isPanelOpen = false
     /// The notch's width and the menu bar's height on the island's screen. The width is 0 on a screen with no notch.
@@ -453,7 +471,7 @@ struct ContentView: View {
     @ViewBuilder private var fullPanel: some View {
         let sorted = store.alphabetical
         let cardTasks = sorted.filter(\.showsAsCard)
-        let todo = sorted.filter { !$0.showsAsCard && $0.doneMinutes == nil }
+        let todo = store.upNext
         let done = sorted.filter { $0.doneMinutes != nil }
         let doneTotal = TaskStore.format(minutes: done.compactMap(\.doneMinutes).reduce(0, +))
         VStack(alignment: .leading, spacing: 10) {
@@ -496,7 +514,7 @@ struct ContentView: View {
                     }
                     if !todo.isEmpty {
                         section("Up next", detail: "\(todo.count)", isOpen: $ui.showTodo)
-                        if ui.showTodo { ForEach(todo) { todoRow($0) } }
+                        if ui.showTodo { ForEach(Array(todo.enumerated()), id: \.element.id) { todoRow($1, position: $0) } }
                     }
                     if !done.isEmpty {
                         section("Done", detail: "\(done.count) · \(doneTotal)", isOpen: $ui.showDone)
@@ -570,7 +588,8 @@ struct ContentView: View {
         cardGradients[Int(task.id.uuid.0) % cardGradients.count]
     }
 
-    private func todoRow(_ task: TaskItem) -> some View {
+    /// One Up next row. Drag a row onto another to take its spot in the queue.
+    private func todoRow(_ task: TaskItem, position: Int) -> some View {
         HStack(spacing: 8) {
             Circle().fill(LinearGradient(colors: colors(task), startPoint: .top, endPoint: .bottom))
                 .frame(width: 8, height: 8)
@@ -582,7 +601,22 @@ struct ContentView: View {
         }
         .font(.callout)
         .padding(.leading, 4)
-        .contextMenu { menu(task) }
+        .padding(.vertical, 2)
+        .background(Color.primary.opacity(ui.upNextDropTargetID == task.id ? 0.12 : 0),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .contentShape(Rectangle())
+        .draggable(task.id.uuidString) { Text(task.title).font(.callout).padding(6) }
+        .dropDestination(for: String.self) { droppedIDs, _ in
+            guard let id = droppedIDs.first.flatMap(UUID.init(uuidString:)) else { return false }
+            act { store.moveInUpNext(id, to: position) }
+            return true
+        } isTargeted: { isOver in
+            if isOver { ui.upNextDropTargetID = task.id } else if ui.upNextDropTargetID == task.id { ui.upNextDropTargetID = nil }
+        }
+        .contextMenu {
+            if position > 0 { Button("Move to top") { act { store.moveInUpNext(task.id, to: 0) } } }
+            menu(task)
+        }
     }
 
     private func doneRow(_ task: TaskItem) -> some View {
