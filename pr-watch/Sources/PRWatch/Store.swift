@@ -58,7 +58,7 @@ final class Store: ObservableObject {
     /// so the icon and the Mac alerts agree on what matters.
     var alertWorthyNotifications: [GitHubNotification] {
         snapshot.notifications.filter {
-            Alerts.shouldAlert(for: $0, config: watchConfig, commentedPRKeys: snapshot.commentedPRKeys)
+            Alerts.shouldAlert(for: $0, config: watchConfig, snapshot: snapshot)
         }
     }
 
@@ -97,7 +97,7 @@ final class Store: ObservableObject {
         var pendingAlerts: [PendingAlert] = []
         for item in unalertedItems {
             guard let prNumber = item.prNumber,
-                  Alerts.shouldAlert(for: item, config: config, commentedPRKeys: freshSnapshot.commentedPRKeys) else { continue }
+                  Alerts.shouldAlert(for: item, config: config, snapshot: freshSnapshot) else { continue }
             pendingAlerts.append(PendingAlert(repo: item.repository.fullName, prTitle: item.subject.title,
                                               prNumber: prNumber, url: item.webURL))
         }

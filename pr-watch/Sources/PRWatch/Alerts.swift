@@ -43,15 +43,17 @@ struct WatchConfig {
 enum Alerts {
     /// True if your settings say this notification deserves a Mac alert.
     /// CI results and merge conflicts never pop up: the menu bar icon already shows them.
-    static func shouldAlert(for item: GitHubNotification, config: WatchConfig, commentedPRKeys: Set<String>) -> Bool {
+    static func shouldAlert(for item: GitHubNotification, config: WatchConfig, snapshot: Snapshot) -> Bool {
         guard config.watches(repo: item.repository.fullName) else { return false }
+        // GitHub's reason flips from "author" to "comment" once you comment on your own PR,
+        // so check who wrote the PR too.
+        let isMyPR = item.reason == "author" || (item.prKey.map(snapshot.myPRKeys.contains) ?? false)
+        if isMyPR { return config.notifyOnMyPRs }
         switch item.reason {
-        case "author":
-            return config.notifyOnMyPRs
         case "mention" where config.notifyOnAllMentions, "team_mention" where config.notifyOnAllMentions:
             return true
         default:
-            let isCommentedPR = item.prKey.map(commentedPRKeys.contains) ?? false
+            let isCommentedPR = item.prKey.map(snapshot.commentedPRKeys.contains) ?? false
             return config.notifyOnPRsICommented && isCommentedPR
         }
     }

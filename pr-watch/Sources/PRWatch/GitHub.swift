@@ -102,6 +102,8 @@ struct GitHubNotification: Identifiable, Decodable {
 /// Everything one poll learns from GitHub.
 struct Snapshot {
     var myPRs: [PullRequest] = []
+    /// Your 50 most recently updated PRs, open or not, keyed by "owner/repo#123".
+    var myPRKeys: Set<String> = []
     /// Open PRs by someone else that you commented on or reviewed, newest activity first.
     var reviewingPRs: [PullRequest] = []
     /// Reviewing PRs where you did the latest thing, so the ball is in the author's court.
@@ -140,6 +142,9 @@ enum GitHub {
       viewer { login }
       mine: search(query: "is:pr is:open author:@me archived:false sort:updated-desc", type: ISSUE, first: 20) {
         nodes { ...prFields }
+      }
+      myRecent: search(query: "is:pr author:@me archived:false sort:updated-desc", type: ISSUE, first: 50) {
+        nodes { ... on PullRequest { number repository { nameWithOwner } } }
       }
       commented: search(query: "is:pr -author:@me commenter:@me sort:updated-desc", type: ISSUE, first: 50) {
         nodes { ...prKey }
@@ -193,10 +198,17 @@ enum GitHub {
     static func fetchSnapshot() throws -> Snapshot {
         struct SearchResponse: Decodable {
             let data: Results
-            struct Results: Decodable { let viewer: Viewer; let mine: Search; let commented, reviewed: KeySearch }
+            struct Results: Decodable {
+                let viewer: Viewer
+                let mine: Search
+                let myRecent: RefSearch
+                let commented, reviewed: KeySearch
+            }
             struct Viewer: Decodable { let login: String }
             struct Search: Decodable { let nodes: [PullRequest] }
             struct KeySearch: Decodable { let nodes: [CommentedNode] }
+            struct RefSearch: Decodable { let nodes: [PRRef] }
+            struct PRRef: Decodable { let number: Int; let repository: PullRequest.Repo }
         }
         /// Each commented/reviewed result feeds both the alerts (CommentedPR) and the panel (PullRequest).
         struct CommentedNode: Decodable {
@@ -225,7 +237,8 @@ enum GitHub {
             .values.filter { $0.state == "OPEN" }
             .sorted { $0.updatedAt > $1.updatedAt }
         let waitingOnAuthorPRKeys = Set(reviewingPRs.filter { $0.lastHumanLogin == search.viewer.login }.map(\.id))
-        return Snapshot(myPRs: search.mine.nodes, reviewingPRs: reviewingPRs,
+        let myPRKeys = Set(search.myRecent.nodes.map { "\($0.repository.nameWithOwner)#\($0.number)" })
+        return Snapshot(myPRs: search.mine.nodes, myPRKeys: myPRKeys, reviewingPRs: reviewingPRs,
                         waitingOnAuthorPRKeys: waitingOnAuthorPRKeys, notifications: notifications, commentedPRs: commentedPRs)
     }
 
