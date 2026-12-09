@@ -4,7 +4,6 @@ import Foundation
 /// Re-read on every poll, so edits apply within a minute.
 struct WatchConfig {
     var notifyOnMyPRs = true
-    var notifyOnCI = true
     var notifyOnPRsICommented = true
     var notifyOnPushesToPRsICommented = true
     var notifyOnAllMentions = false
@@ -24,7 +23,6 @@ struct WatchConfig {
             let isYes = parts[1] == "yes"
             switch parts[0] {
             case "notify_on_my_prs": config.notifyOnMyPRs = isYes
-            case "notify_on_ci": config.notifyOnCI = isYes
             case "notify_on_prs_i_commented": config.notifyOnPRsICommented = isYes
             case "notify_on_pushes_to_prs_i_commented": config.notifyOnPushesToPRsICommented = isYes
             case "notify_on_all_mentions": config.notifyOnAllMentions = isYes
@@ -43,37 +41,40 @@ struct WatchConfig {
 
 /// Decides which GitHub notifications become Mac alerts, and sends them.
 enum Alerts {
-    /// The alert heading for a notification, or nil if your settings say to skip it.
-    /// Same rules as pr-watch.sh.
-    static func heading(for item: GitHubNotification, config: WatchConfig, commentedPRKeys: Set<String>) -> String? {
-        guard config.watches(repo: item.repository.fullName) else { return nil }
+    /// True if your settings say this notification deserves a Mac alert.
+    /// CI results and merge conflicts never pop up: the menu bar icon already shows them.
+    static func shouldAlert(for item: GitHubNotification, config: WatchConfig, commentedPRKeys: Set<String>) -> Bool {
+        guard config.watches(repo: item.repository.fullName) else { return false }
         switch item.reason {
         case "author":
-            return config.notifyOnMyPRs ? "Update on your PR" : nil
-        case "ci_activity":
-            return config.notifyOnCI ? "CI finished" : nil
+            return config.notifyOnMyPRs
         case "mention" where config.notifyOnAllMentions, "team_mention" where config.notifyOnAllMentions:
-            return "You were mentioned"
+            return true
         default:
             let isCommentedPR = item.prKey.map(commentedPRKeys.contains) ?? false
-            return config.notifyOnPRsICommented && isCommentedPR ? "New activity on a PR you commented on" : nil
+            return config.notifyOnPRsICommented && isCommentedPR
         }
     }
 
-    /// Pops a Mac notification. Uses terminal-notifier when installed so a click opens the PR.
-    static func send(heading: String, message: String, subtitle: String, url: URL) {
+    /// Longest PR title shown before it gets cut with "…".
+    private static let maxTitleLength = 60
+
+    /// Pops a two-line Mac notification: who did what, then the PR title.
+    /// Uses terminal-notifier when installed so a click opens the PR.
+    static func send(headline: String, prTitle: String, url: URL) {
+        let shortTitle = prTitle.count > maxTitleLength
+            ? prTitle.prefix(maxTitleLength - 1).trimmingCharacters(in: .whitespaces) + "…" : prTitle
         let process = Process()
         let notifierPath = ["/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"]
             .first { FileManager.default.isExecutableFile(atPath: $0) }
         if let notifierPath {
             process.executableURL = URL(fileURLWithPath: notifierPath)
-            process.arguments = ["-title", heading, "-message", message, "-subtitle", subtitle,
-                                 "-open", url.absoluteString]
+            process.arguments = ["-title", headline, "-message", shortTitle, "-open", url.absoluteString]
         } else {
             process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             process.arguments = ["-e", "on run argv", "-e",
-                                 "display notification (item 2 of argv) with title (item 1 of argv) subtitle (item 3 of argv)",
-                                 "-e", "end run", heading, message, subtitle]
+                                 "display notification (item 2 of argv) with title (item 1 of argv)",
+                                 "-e", "end run", headline, shortTitle]
         }
         try? process.run()
     }
@@ -86,9 +87,9 @@ struct SeenState: Codable {
     var viewedVersions: Set<String> = []
     /// Latest commit we saw on each PR you commented on, keyed by "owner/repo#123".
     var commentedPRHeads: [String: String] = [:]
-    /// Your PRs that had failed CI or merge conflicts last poll, so we alert only when one flips.
-    var failingCIPRKeys: Set<String> = []
-    var conflictingPRKeys: Set<String> = []
+    /// The last event we alerted about on each PR, keyed by "owner/repo#123",
+    /// so a bot bumping the thread doesn't repeat an old alert.
+    var alertedEventIDs: [String: String] = [:]
 
     private static let file = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".local/state/pr-watch-app/seen.json")
@@ -113,7 +114,6 @@ extension SeenState {
         alertedVersions = try saved.decodeIfPresent(Set<String>.self, forKey: .alertedVersions) ?? []
         viewedVersions = try saved.decodeIfPresent(Set<String>.self, forKey: .viewedVersions) ?? []
         commentedPRHeads = try saved.decodeIfPresent([String: String].self, forKey: .commentedPRHeads) ?? [:]
-        failingCIPRKeys = try saved.decodeIfPresent(Set<String>.self, forKey: .failingCIPRKeys) ?? []
-        conflictingPRKeys = try saved.decodeIfPresent(Set<String>.self, forKey: .conflictingPRKeys) ?? []
+        alertedEventIDs = try saved.decodeIfPresent([String: String].self, forKey: .alertedEventIDs) ?? [:]
     }
 }

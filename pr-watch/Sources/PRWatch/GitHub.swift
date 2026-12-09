@@ -32,11 +32,16 @@ struct PullRequest: Identifiable, Decodable {
         /// Who did it, or nil if it was a bot or GitHub can't tell.
         var humanLogin: String? {
             let account = author ?? actor
-            if let account { return account.kind == "Bot" ? nil : account.login }
+            if let account { return account.isBot ? nil : account.login }
             return commit?.author?.user?.login
         }
     }
-    struct Account: Decodable { let login: String; let kind: String }
+    struct Account: Decodable {
+        let login: String
+        let kind: String
+        /// Bot commits come back as a User named like "release-bot[bot]", so check the name too.
+        var isBot: Bool { kind == "Bot" || login.hasSuffix("[bot]") }
+    }
     struct PushedCommit: Decodable { let author: CommitAuthor? }
     struct CommitAuthor: Decodable { let user: CommitUser? }
     struct CommitUser: Decodable { let login: String }
@@ -184,7 +189,7 @@ enum GitHub {
         return printed
     }
 
-    /// Fetches your PRs, PRs you commented on or reviewed, and unread PR/CI notifications.
+    /// Fetches your PRs, PRs you commented on or reviewed, and unread PR notifications.
     static func fetchSnapshot() throws -> Snapshot {
         struct SearchResponse: Decodable {
             let data: Results
@@ -210,7 +215,7 @@ enum GitHub {
         let search = try decoder.decode(SearchResponse.self, from: searchData).data
         let notificationData = try run(["api", "notifications", "-X", "GET", "-f", "per_page=50"])
         let notifications = try decoder.decode([GitHubNotification].self, from: notificationData)
-            .filter { $0.subject.type == "PullRequest" || $0.subject.type == "CheckSuite" }
+            .filter { $0.subject.type == "PullRequest" }
 
         let commentedNodes = search.commented.nodes + search.reviewed.nodes
         let commentedPRs = Dictionary(commentedNodes.map { ($0.commentedPR.key, $0.commentedPR) },
@@ -224,37 +229,94 @@ enum GitHub {
                         waitingOnAuthorPRKeys: waitingOnAuthorPRKeys, notifications: notifications, commentedPRs: commentedPRs)
     }
 
-    private static let lastActorQuery = """
+    private static let latestEventQuery = """
     query($owner: String!, $name: String!, $number: Int!) {
       viewer { login }
       repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-        timelineItems(last: 1, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, PULL_REQUEST_COMMIT,
+        timelineItems(last: 5, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, PULL_REQUEST_COMMIT,
             MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT, REVIEW_REQUESTED_EVENT,
             READY_FOR_REVIEW_EVENT, HEAD_REF_FORCE_PUSHED_EVENT]) {
           nodes {
-            ... on IssueComment { author { login } }
-            ... on PullRequestReview { author { login } }
-            ... on PullRequestCommit { commit { author { user { login } } } }
-            ... on MergedEvent { actor { login } }
-            ... on ClosedEvent { actor { login } }
-            ... on ReopenedEvent { actor { login } }
-            ... on ReviewRequestedEvent { actor { login } }
-            ... on ReadyForReviewEvent { actor { login } }
-            ... on HeadRefForcePushedEvent { actor { login } }
+            eventType: __typename
+            ... on IssueComment { id author { login kind: __typename } }
+            ... on PullRequestReview { id state author { login kind: __typename } }
+            ... on PullRequestCommit { id commit { author { user { login kind: __typename } } } }
+            ... on MergedEvent { id actor { login kind: __typename } }
+            ... on ClosedEvent { id actor { login kind: __typename } }
+            ... on ReopenedEvent { id actor { login kind: __typename } }
+            ... on ReviewRequestedEvent { id actor { login kind: __typename } }
+            ... on ReadyForReviewEvent { id actor { login kind: __typename } }
+            ... on HeadRefForcePushedEvent { id actor { login kind: __typename } }
           } } } } }
     """
 
-    /// True if you did the latest thing on the PR (comment, review, push, merge, ...),
-    /// so there's nothing to alert you about. Treats errors as "no".
-    static func viewerActedLast(repo: String, number: Int) -> Bool {
+    /// The latest thing a person (not a bot) did on a PR: comment, review, push, merge, ...
+    /// Looks back 5 events, so a bot reviewing right after a push doesn't hide the push. Nil on errors.
+    static func latestEvent(repo: String, number: Int) -> PREvent? {
+        struct Response: Decodable {
+            let data: Results
+            struct Results: Decodable { let viewer: Viewer; let repository: Repository }
+            struct Viewer: Decodable { let login: String }
+            struct Repository: Decodable { let pullRequest: PR }
+            struct PR: Decodable { let timelineItems: Items }
+            struct Items: Decodable { let nodes: [Node] }
+            struct Node: Decodable {
+                let eventType: String
+                let id: String?
+                let state: String?
+                let author, actor: PullRequest.Account?
+                let commit: Commit?
+            }
+            struct Commit: Decodable { let author: CommitAuthor? }
+            struct CommitAuthor: Decodable { let user: PullRequest.Account? }
+        }
         let parts = repo.split(separator: "/", maxSplits: 1)
-        guard parts.count == 2 else { return false }
-        let jq = """
-        .data.viewer.login == (.data.repository.pullRequest.timelineItems.nodes[0]
-          | .author.login // .actor.login // .commit.author.user.login)
-        """
-        let answer = try? run(["api", "graphql", "-f", "owner=\(parts[0])", "-f", "name=\(parts[1])",
-                               "-F", "number=\(number)", "-f", "query=\(lastActorQuery)", "--jq", jq])
-        return answer.map { String(decoding: $0, as: UTF8.self).hasPrefix("true") } ?? false
+        guard parts.count == 2,
+              let data = try? run(["api", "graphql", "-f", "owner=\(parts[0])", "-f", "name=\(parts[1])",
+                                   "-F", "number=\(number)", "-f", "query=\(latestEventQuery)"]),
+              let results = try? JSONDecoder().decode(Response.self, from: data).data,
+              let node = results.repository.pullRequest.timelineItems.nodes.last(where: {
+                  let account = $0.author ?? $0.actor ?? $0.commit?.author?.user
+                  return account.map { !$0.isBot } ?? false
+              }),
+              let id = node.id else { return nil }
+        let account = node.author ?? node.actor ?? node.commit?.author?.user
+        return PREvent(id: id, eventType: node.eventType, reviewState: node.state,
+                       actorLogin: account?.login, actorIsBot: account?.isBot ?? false,
+                       byViewer: account?.login == results.viewer.login)
+    }
+}
+
+/// One thing that happened on a PR, used to write the alert heading.
+struct PREvent {
+    let id: String
+    /// GitHub's type name, like IssueComment or PullRequestReview.
+    let eventType: String
+    /// APPROVED, CHANGES_REQUESTED, or COMMENTED. Only set for reviews.
+    let reviewState: String?
+    /// Nil when GitHub can't tie a pushed commit to an account.
+    let actorLogin: String?
+    let actorIsBot: Bool
+    let byViewer: Bool
+
+    /// Like "✅ alex approved". Nil if a bot did it or the person is unknown, so no alert goes out.
+    var headline: String? {
+        guard let actorLogin, !actorIsBot else { return nil }
+        let (emoji, verb): (String, String)
+        switch (eventType, reviewState) {
+        case ("PullRequestReview", "APPROVED"): (emoji, verb) = ("✅", "approved")
+        case ("PullRequestReview", "CHANGES_REQUESTED"): (emoji, verb) = ("🛑", "requested changes")
+        case ("PullRequestReview", _): (emoji, verb) = ("💬", "reviewed")
+        case ("IssueComment", _): (emoji, verb) = ("💬", "commented")
+        case ("PullRequestCommit", _): (emoji, verb) = ("⬆️", "pushed")
+        case ("HeadRefForcePushedEvent", _): (emoji, verb) = ("⬆️", "force-pushed")
+        case ("MergedEvent", _): (emoji, verb) = ("🟣", "merged")
+        case ("ClosedEvent", _): (emoji, verb) = ("⛔️", "closed")
+        case ("ReopenedEvent", _): (emoji, verb) = ("🔄", "reopened")
+        case ("ReviewRequestedEvent", _): (emoji, verb) = ("👀", "requested a review")
+        case ("ReadyForReviewEvent", _): (emoji, verb) = ("👀", "marked ready for review")
+        default: (emoji, verb) = ("🔔", "updated")
+        }
+        return "\(emoji) \(actorLogin) \(verb)"
     }
 }

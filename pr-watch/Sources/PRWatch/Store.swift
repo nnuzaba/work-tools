@@ -58,7 +58,7 @@ final class Store: ObservableObject {
     /// so the icon and the Mac alerts agree on what matters.
     var alertWorthyNotifications: [GitHubNotification] {
         snapshot.notifications.filter {
-            Alerts.heading(for: $0, config: watchConfig, commentedPRKeys: snapshot.commentedPRKeys) != nil
+            Alerts.shouldAlert(for: $0, config: watchConfig, commentedPRKeys: snapshot.commentedPRKeys)
         }
     }
 
@@ -69,12 +69,12 @@ final class Store: ObservableObject {
         seenState.save()
     }
 
-    /// One Mac alert waiting to go out.
+    /// One PR that might get a Mac alert, once we know who did the latest thing on it.
     private struct PendingAlert {
-        let heading, message, repo: String
-        /// Skip the alert if you did the latest thing on this PR. Nil to always send it.
-        let lastActorCheckPRNumber: Int?
+        let repo, prTitle: String
+        let prNumber: Int
         let url: URL
+        var prKey: String { "\(repo)#\(prNumber)" }
     }
 
     /// Alerts about notifications and pushes that showed up since the last poll.
@@ -82,15 +82,8 @@ final class Store: ObservableObject {
         let freshVersions = Set(freshSnapshot.notifications.map(\.version))
         let unalertedItems = freshSnapshot.notifications.filter { !seenState.alertedVersions.contains($0.version) }
         let previousHeads = seenState.commentedPRHeads
-        let previousFailingCIKeys = seenState.failingCIPRKeys
-        let previousConflictingKeys = seenState.conflictingPRKeys
         seenState.alertedVersions = freshVersions
         seenState.commentedPRHeads = freshSnapshot.commentedPRs.mapValues(\.headRefOid)
-        seenState.failingCIPRKeys = Set(freshSnapshot.myPRs.filter(\.ciFailed).map(\.id))
-        // GitHub says UNKNOWN while it rechecks, so keep a conflicting PR flagged until it says MERGEABLE.
-        seenState.conflictingPRKeys = Set(freshSnapshot.myPRs.filter {
-            $0.hasConflicts || ($0.mergeCheckPending && previousConflictingKeys.contains($0.id))
-        }.map(\.id))
         let isBaselinePoll = !hasSeenBaseline
         if isBaselinePoll {
             seenState.viewedVersions = freshVersions
@@ -102,42 +95,39 @@ final class Store: ObservableObject {
 
         let config = watchConfig
         var pendingAlerts: [PendingAlert] = []
+        for item in unalertedItems {
+            guard let prNumber = item.prNumber,
+                  Alerts.shouldAlert(for: item, config: config, commentedPRKeys: freshSnapshot.commentedPRKeys) else { continue }
+            pendingAlerts.append(PendingAlert(repo: item.repository.fullName, prTitle: item.subject.title,
+                                              prNumber: prNumber, url: item.webURL))
+        }
         if config.notifyOnPushesToPRsICommented {
             for pr in freshSnapshot.commentedPRs.values where config.watches(repo: pr.repository.nameWithOwner) {
                 guard let previousHead = previousHeads[pr.key], previousHead != pr.headRefOid else { continue }
                 let commitsPage = URL(string: "https://github.com/\(pr.repository.nameWithOwner)/pull/\(pr.number)/commits")!
-                pendingAlerts.append(PendingAlert(heading: "New commits pushed", message: pr.title,
-                                                  repo: pr.repository.nameWithOwner, lastActorCheckPRNumber: pr.number,
-                                                  url: commitsPage))
+                pendingAlerts.append(PendingAlert(repo: pr.repository.nameWithOwner, prTitle: pr.title,
+                                                  prNumber: pr.number, url: commitsPage))
             }
-        }
-        // No last-actor check here: your own push is usually what broke CI, and you still want to know.
-        for pr in freshSnapshot.myPRs where config.watches(repo: pr.repository.nameWithOwner) {
-            if config.notifyOnCI, pr.ciFailed, !previousFailingCIKeys.contains(pr.id) {
-                pendingAlerts.append(PendingAlert(heading: "CI failed on your PR", message: pr.title,
-                                                  repo: pr.repository.nameWithOwner, lastActorCheckPRNumber: nil,
-                                                  url: pr.url.appendingPathComponent("checks")))
-            }
-            if config.notifyOnMyPRs, pr.hasConflicts, !previousConflictingKeys.contains(pr.id) {
-                pendingAlerts.append(PendingAlert(heading: "Merge conflicts on your PR", message: pr.title,
-                                                  repo: pr.repository.nameWithOwner, lastActorCheckPRNumber: nil,
-                                                  url: pr.url))
-            }
-        }
-        for item in unalertedItems {
-            guard let heading = Alerts.heading(for: item, config: config,
-                                               commentedPRKeys: freshSnapshot.commentedPRKeys) else { continue }
-            pendingAlerts.append(PendingAlert(heading: heading, message: item.subject.title,
-                                              repo: item.repository.fullName, lastActorCheckPRNumber: item.prNumber,
-                                              url: item.webURL))
         }
         guard !pendingAlerts.isEmpty else { return }
+        let previousAlertedEventIDs = seenState.alertedEventIDs
         Task.detached {
+            var alertedEventIDs = previousAlertedEventIDs
             for alert in pendingAlerts {
-                if let prNumber = alert.lastActorCheckPRNumber, GitHub.viewerActedLast(repo: alert.repo, number: prNumber) { continue }
-                Alerts.send(heading: alert.heading, message: alert.message, subtitle: alert.repo, url: alert.url)
+                // One alert per event: skip it if we already alerted on it, or you or a bot did it.
+                guard let event = GitHub.latestEvent(repo: alert.repo, number: alert.prNumber),
+                      alertedEventIDs[alert.prKey] != event.id, !event.byViewer,
+                      let headline = event.headline else { continue }
+                alertedEventIDs[alert.prKey] = event.id
+                Alerts.send(headline: headline, prTitle: alert.prTitle, url: alert.url)
             }
+            await self.saveAlertedEventIDs(alertedEventIDs)
         }
+    }
+
+    private func saveAlertedEventIDs(_ alertedEventIDs: [String: String]) {
+        seenState.alertedEventIDs = alertedEventIDs
+        seenState.save()
     }
 
     /// Starts a poll unless one is already running. On failure the old data stays on screen.
