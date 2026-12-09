@@ -233,6 +233,7 @@ enum GitHub {
     query($owner: String!, $name: String!, $number: Int!) {
       viewer { login }
       repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        merged
         timelineItems(last: 5, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, PULL_REQUEST_COMMIT,
             MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT, REVIEW_REQUESTED_EVENT,
             READY_FOR_REVIEW_EVENT, HEAD_REF_FORCE_PUSHED_EVENT]) {
@@ -258,7 +259,7 @@ enum GitHub {
             struct Results: Decodable { let viewer: Viewer; let repository: Repository }
             struct Viewer: Decodable { let login: String }
             struct Repository: Decodable { let pullRequest: PR }
-            struct PR: Decodable { let timelineItems: Items }
+            struct PR: Decodable { let merged: Bool; let timelineItems: Items }
             struct Items: Decodable { let nodes: [Node] }
             struct Node: Decodable {
                 let eventType: String
@@ -280,8 +281,11 @@ enum GitHub {
                   return account.map { !$0.isBot } ?? false
               }),
               let id = node.id else { return nil }
+        // Merging logs a MergedEvent and then a ClosedEvent, so the close is really the merge.
+        let pullRequest = results.repository.pullRequest
+        let eventType = node.eventType == "ClosedEvent" && pullRequest.merged ? "MergedEvent" : node.eventType
         let account = node.author ?? node.actor ?? node.commit?.author?.user
-        return PREvent(id: id, eventType: node.eventType, reviewState: node.state,
+        return PREvent(id: id, eventType: eventType, reviewState: node.state,
                        actorLogin: account?.login, actorIsBot: account?.isBot ?? false,
                        byViewer: account?.login == results.viewer.login)
     }
