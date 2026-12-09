@@ -143,8 +143,9 @@ struct MenuPanel: View {
         }
     }
 
+    /// Your open PRs, newest activity first.
     private var yourPRRows: [PanelRowItem] {
-        groupedByStack(store.snapshot.myPRs.sorted { urgencyRank($0) < urgencyRank($1) }).map { stacked in
+        groupedByStack(store.snapshot.myPRs.sorted { $0.updatedAt > $1.updatedAt }).map { stacked in
             let (octicon, tint, detail) = statusSummary(for: stacked.pr)
             return rowItem(for: stacked, octicon: octicon, tint: tint, status: detail)
         }
@@ -186,15 +187,6 @@ struct MenuPanel: View {
     /// Drops the owner ("PromiseNetwork/promisepay#12" → "promisepay#12") so the status fits.
     private func shortName(_ fullName: String) -> String {
         fullName.split(separator: "/", maxSplits: 1).last.map(String.init) ?? fullName
-    }
-
-    /// Orders your PRs so the ones that need you come first and drafts sink to the bottom.
-    private func urgencyRank(_ pr: PullRequest) -> Int {
-        if pr.needsFix { return 0 }
-        if pr.reviewDecision == "CHANGES_REQUESTED" { return 1 }
-        if pr.ciRunning { return 2 }
-        if pr.reviewDecision == "APPROVED" { return 3 }
-        return pr.isDraft ? 5 : 4
     }
 
     private func statusSummary(for pr: PullRequest) -> (octicon: Octicon, tint: Color, detail: String) {
