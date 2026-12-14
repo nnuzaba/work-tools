@@ -20,6 +20,20 @@ struct TaskItem: Codable, Identifiable {
     }
 }
 
+/// One day's tracked time, split by category. A task's category is the word before its colon ("dev: x" is dev).
+struct DayStats: Identifiable {
+    var date: Date
+    var minutesByCategory: [String: Int] = [:]
+    var id: Date { date }
+    var minutes: Int { minutesByCategory.values.reduce(0, +) }
+
+    static func category(of title: String) -> String {
+        guard let colon = title.firstIndex(of: ":") else { return "other" }
+        let word = title[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+        return word.isEmpty ? "other" : word
+    }
+}
+
 /// Holds today's tasks and saves them to disk on every change. A fresh list starts only when the user asks.
 @MainActor
 final class TaskStore: ObservableObject {
@@ -180,6 +194,43 @@ final class TaskStore: ObservableObject {
         if let data = try? encoder.encode(log) { try? data.write(to: url, options: .atomic) }
     }
 
+    /// A single task log entry this long is a timer someone forgot to stop, so stats leave it out.
+    static let forgottenTimerMinutes = 8 * 60
+
+    /// Today at midnight, where today flips at 4am like `dayKey`.
+    static func today() -> Date {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.date(from: dayKey()) ?? Date()
+    }
+
+    /// Minutes per day for `dayCount` days from `start`, from days/<day>.json plus today's live list.
+    /// Days with nothing logged, including days still ahead, come back as 0. Also counts entries left out as forgotten timers.
+    func days(from start: Date, count dayCount: Int) -> (days: [DayStats], skippedEntries: Int) {
+        var skippedEntries = 0
+        var minutesByDay: [String: [(title: String, minutes: Int)]] = [:]
+        let files = (try? FileManager.default.contentsOfDirectory(at: Self.daysFolder, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.pathExtension == "json" {
+            guard let log = (try? Data(contentsOf: file)).flatMap({ try? JSONDecoder().decode(DayLog.self, from: $0) }) else { continue }
+            minutesByDay[log.day, default: []] += log.tasks.map { ($0.title, $0.minutes) }
+        }
+        let now = Date()
+        minutesByDay[day, default: []] += tasks.map { ($0.title, $0.doneMinutes ?? Int($0.elapsed(at: now) / 60)) }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let days = (0..<dayCount).map { offset -> DayStats in
+            let date = Calendar.current.date(byAdding: .day, value: offset, to: start) ?? start
+            var stats = DayStats(date: date)
+            for entry in minutesByDay[formatter.string(from: date)] ?? [] {
+                if entry.minutes >= Self.forgottenTimerMinutes { skippedEntries += 1; continue }
+                stats.minutesByCategory[DayStats.category(of: entry.title), default: 0] += entry.minutes
+            }
+            return stats
+        }
+        return (days, skippedEntries)
+    }
+
     private func appendToHistory() {
         guard !tasks.isEmpty else { return }
         let url = Self.folder.appendingPathComponent("history.md")
@@ -200,6 +251,8 @@ final class PanelState: ObservableObject {
     @Published var draft = ""
     @Published var showTodo = false
     @Published var showDone = false
+    /// True while the panel shows past days' hours instead of today's list.
+    @Published var showStats = false
     @Published var renamingTaskID: UUID?
     @Published var renameDraft = ""
     /// The Up next row a dragged task is hovering over, so that row can show where the task will land.
@@ -476,8 +529,8 @@ struct ContentView: View {
         let doneTotal = TaskStore.format(minutes: done.compactMap(\.doneMinutes).reduce(0, +))
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Today").font(.title3.bold()).allowsHitTesting(false)
-                if !done.isEmpty {
+                Text(ui.showStats ? "Last 2 weeks" : "Today").font(.title3.bold()).allowsHitTesting(false)
+                if !done.isEmpty && !ui.showStats {
                     Text("🔥 \(doneTotal)").font(.caption.bold()).foregroundStyle(.orange)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(.orange.opacity(0.2), in: Capsule())
@@ -485,6 +538,10 @@ struct ContentView: View {
                 }
                 Spacer()
                 Group {
+                    Button { act { ui.showStats.toggle() } } label: {
+                        Image(systemName: ui.showStats ? "list.bullet" : "chart.bar.fill")
+                    }
+                    .help(ui.showStats ? "Back to today" : "Hours on past days")
                     Menu {
                         Button("Clear Done and start a new day") { act { store.startNewDay() } }
                     } label: { Image(systemName: "arrow.counterclockwise") }
@@ -494,6 +551,105 @@ struct ContentView: View {
                 }
                 .foregroundStyle(.secondary)
             }
+            if ui.showStats { statsView } else { todayList(cardTasks: cardTasks, todo: todo, done: done, doneTotal: doneTotal) }
+        }
+        .buttonStyle(Pressable())
+        // Starts below the notch and menu bar, which cover the top of the island.
+        .padding(.top, ui.islandStripHeight + 8)
+        .padding([.horizontal, .bottom], 16)
+        .frame(width: 440)
+    }
+
+    /// Last week and this week's tracked hours, one bar per day, and where the time went by category.
+    /// Weeks run Saturday to Friday. Weekend hours add to a week's total, but the daily average still divides
+    /// by weekdays only, so weekend work counts as extra. Read from disk on each draw, which is cheap.
+    @ViewBuilder private var statsView: some View {
+        let today = TaskStore.today()
+        // Calendar weekdays run 1 (Sunday) to 7 (Saturday), so this is 0 on Saturday, 1 on Sunday, and so on.
+        let daysSinceSaturday = Calendar.current.component(.weekday, from: today) % 7
+        let thisWeekStart = Calendar.current.date(byAdding: .day, value: -daysSinceSaturday, to: today) ?? today
+        let lastWeekStart = Calendar.current.date(byAdding: .day, value: -7, to: thisWeekStart) ?? today
+        let twoWeeks = store.days(from: lastWeekStart, count: 14)
+        let days = twoWeeks.days
+        let skippedEntries = twoWeeks.skippedEntries
+        let lastWeek = Array(days.prefix(7))
+        let thisWeek = Array(days.suffix(7))
+        let thisWeekWeekdaysSoFar = thisWeek.filter { $0.date <= today && !Calendar.current.isDateInWeekend($0.date) }.count
+        let tallestDay = max(days.map(\.minutes).max() ?? 0, 60)
+        let categories = days.flatMap(\.minutesByCategory)
+            .reduce(into: [String: Int]()) { totals, entry in totals[entry.key, default: 0] += entry.value }
+            .filter { $0.value > 0 }.sorted { $0.value > $1.value }
+        let weekdayFormatter = Self.dateFormatter("EEEEE")
+        let dateFormatter = Self.dateFormatter("EEE MMM d")
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                weekTile("Last week", lastWeek, weekdays: 5)
+                weekTile("This week", thisWeek, weekdays: thisWeekWeekdaysSoFar)
+            }
+            HStack(alignment: .bottom, spacing: 5) {
+                ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
+                    // A wider gap between the two weeks.
+                    if index == 7 { Color.clear.frame(width: 6) }
+                    let isWeekend = Calendar.current.isDateInWeekend(day.date)
+                    VStack(spacing: 4) {
+                        Text(day.minutes > 0 ? String(format: "%.1f", Double(day.minutes) / 60) : "")
+                            .font(.system(size: 9, weight: .semibold)).monospacedDigit().foregroundStyle(.secondary)
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(LinearGradient(colors: cardGradients[0], startPoint: .bottom, endPoint: .top))
+                            .opacity(isWeekend ? 0.5 : 1)
+                            .frame(height: max(CGFloat(day.minutes) / CGFloat(tallestDay) * 110, 2))
+                        Text(weekdayFormatter.string(from: day.date)).font(.caption2.bold())
+                            .foregroundStyle(isWeekend ? .tertiary : .secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .help("\(dateFormatter.string(from: day.date)): \(TaskStore.format(minutes: day.minutes))")
+                }
+            }
+            .frame(height: 150, alignment: .bottom)
+            ForEach(categories.prefix(6), id: \.key) { category, minutes in
+                HStack(spacing: 8) {
+                    Text(category).frame(width: 80, alignment: .leading).lineLimit(1)
+                    GeometryReader { space in
+                        Capsule().fill(LinearGradient(colors: cardGradients[1], startPoint: .leading, endPoint: .trailing))
+                            .frame(width: max(space.size.width * CGFloat(minutes) / CGFloat(categories[0].value), 4))
+                    }
+                    .frame(height: 8)
+                    Text(TaskStore.format(minutes: minutes)).monospacedDigit().foregroundStyle(.secondary)
+                        .frame(width: 60, alignment: .trailing)
+                }
+                .font(.caption)
+            }
+            if skippedEntries > 0 {
+                Text("Left out \(skippedEntries) task\(skippedEntries == 1 ? "" : "s") over 8h, likely a timer left running.")
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private static func dateFormatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    /// A week's total, and its average per weekday: the whole week's minutes, weekends included, over `weekdays`.
+    private func weekTile(_ label: String, _ week: [DayStats], weekdays: Int) -> some View {
+        let total = week.map(\.minutes).reduce(0, +)
+        let weekendMinutes = week.filter { Calendar.current.isDateInWeekend($0.date) }.map(\.minutes).reduce(0, +)
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(label.uppercased()).font(.caption2.bold()).tracking(0.6).foregroundStyle(.secondary)
+            Text(TaskStore.format(minutes: total)).font(.title3.bold()).monospacedDigit()
+            Text("\(TaskStore.format(minutes: total / max(weekdays, 1))) a day"
+                 + (weekendMinutes > 0 ? " · +\(TaskStore.format(minutes: weekendMinutes)) weekend" : ""))
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    /// Today's add field, running cards, Up next and Done.
+    @ViewBuilder private func todayList(cardTasks: [TaskItem], todo: [TaskItem], done: [TaskItem], doneTotal: String) -> some View {
             HStack(spacing: 6) {
                 Image(systemName: "plus").foregroundStyle(.secondary)
                 TextField("Add a task  ·  ⌘↩ starts it", text: $ui.draft).textFieldStyle(.plain)
@@ -525,12 +681,6 @@ struct ContentView: View {
             }
             // The list shows in full until it would run off the screen, then scrolls.
             .frame(height: min(ui.listContentHeight, ui.maxListHeight))
-        }
-        .buttonStyle(Pressable())
-        // Starts below the notch and menu bar, which cover the top of the island.
-        .padding(.top, ui.islandStripHeight + 8)
-        .padding([.horizontal, .bottom], 16)
-        .frame(width: 440)
     }
 
     /// A big card for a task that's running, or paused but kept on screen. Paused cards fade a bit.
