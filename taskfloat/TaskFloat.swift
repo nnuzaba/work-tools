@@ -21,11 +21,14 @@ struct TaskItem: Codable, Identifiable {
 }
 
 /// One day's tracked time, split by category. A task's category is the word before its colon ("dev: x" is dev).
+/// Meeting time is typed in when the day ends, and counts toward the day's total.
 struct DayStats: Identifiable {
     var date: Date
     var minutesByCategory: [String: Int] = [:]
+    var meetingMinutes = 0
     var id: Date { date }
-    var minutes: Int { minutesByCategory.values.reduce(0, +) }
+    var taskMinutes: Int { minutesByCategory.values.reduce(0, +) }
+    var minutes: Int { taskMinutes + meetingMinutes }
 
     static func category(of title: String) -> String {
         guard let colon = title.firstIndex(of: ":") else { return "other" }
@@ -47,7 +50,8 @@ final class TaskStore: ObservableObject {
     private static let daysFolder = folder.appendingPathComponent("days")
 
     /// One finished day as saved in days/<day>.json.
-    private struct DayLog: Codable { var day: String; var tasks: [LoggedTask] }
+    /// `meetingMinutes` is missing from files saved before meetings were tracked.
+    private struct DayLog: Codable { var day: String; var tasks: [LoggedTask]; var meetingMinutes: Int? }
     private struct LoggedTask: Codable { var title: String; var minutes: Int; var isDone: Bool }
 
     init() {
@@ -70,10 +74,11 @@ final class TaskStore: ObservableObject {
         minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h \(minutes % 60)m"
     }
 
-    /// Saves the list to history.md and days/<day>.json, drops done tasks, and zeroes out the unfinished ones.
-    func startNewDay() {
-        appendToHistory()
-        saveDayLog()
+    /// Saves the list and the day's meeting time to history.md and days/<day>.json,
+    /// drops done tasks, and zeroes out the unfinished ones so the next day starts fresh.
+    func endDay(meetingMinutes: Int) {
+        appendToHistory(meetingMinutes: meetingMinutes)
+        saveDayLog(meetingMinutes: meetingMinutes)
         day = Self.dayKey()
         tasks = tasks.filter { $0.doneMinutes == nil }.map { TaskItem(title: $0.title) }
     }
@@ -157,13 +162,14 @@ final class TaskStore: ObservableObject {
     }
 
     /// Today's list as plain text, used for history.md.
-    func summary() -> String {
+    func summary(meetingMinutes: Int = 0) -> String {
         let done = alphabetical.compactMap { t in t.doneMinutes.map { "- \(t.title) — \(Self.format(minutes: $0))" } }
         let open = alphabetical.filter { $0.doneMinutes == nil }
             .map { "- \($0.title) — \(Self.format(minutes: Int($0.elapsed(at: Date()) / 60)))" }
         let total = tasks.compactMap(\.doneMinutes).reduce(0, +)
         var lines = ["## \(day)", "Done (\(Self.format(minutes: total))):"] + done
         if !open.isEmpty { lines += ["In progress:"] + open }
+        if meetingMinutes > 0 { lines += ["Meetings: \(Self.format(minutes: meetingMinutes))"] }
         return lines.joined(separator: "\n")
     }
 
@@ -178,17 +184,18 @@ final class TaskStore: ObservableObject {
     }
 
     /// Writes the day's work to days/<day>.json, one entry per task with its minutes and whether it's done.
-    /// Unstarted carry-over tasks are skipped. Starting a new day twice on one day adds to the same file.
-    private func saveDayLog() {
+    /// Unstarted carry-over tasks are skipped. Ending the day twice on one day adds to the same file.
+    private func saveDayLog(meetingMinutes: Int) {
         let now = Date()
         let entries = alphabetical
             .map { LoggedTask(title: $0.title, minutes: $0.doneMinutes ?? Int($0.elapsed(at: now) / 60), isDone: $0.doneMinutes != nil) }
             .filter { $0.isDone || $0.minutes > 0 }
-        guard !entries.isEmpty else { return }
+        guard !entries.isEmpty || meetingMinutes > 0 else { return }
         let url = Self.daysFolder.appendingPathComponent("\(day).json")
         var log = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(DayLog.self, from: $0) }
             ?? DayLog(day: day, tasks: [])
         log.tasks += entries
+        log.meetingMinutes = (log.meetingMinutes ?? 0) + meetingMinutes
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(log) { try? data.write(to: url, options: .atomic) }
@@ -209,10 +216,12 @@ final class TaskStore: ObservableObject {
     func days(from start: Date, count dayCount: Int) -> (days: [DayStats], skippedEntries: Int) {
         var skippedEntries = 0
         var minutesByDay: [String: [(title: String, minutes: Int)]] = [:]
+        var meetingMinutesByDay: [String: Int] = [:]
         let files = (try? FileManager.default.contentsOfDirectory(at: Self.daysFolder, includingPropertiesForKeys: nil)) ?? []
         for file in files where file.pathExtension == "json" {
             guard let log = (try? Data(contentsOf: file)).flatMap({ try? JSONDecoder().decode(DayLog.self, from: $0) }) else { continue }
             minutesByDay[log.day, default: []] += log.tasks.map { ($0.title, $0.minutes) }
+            meetingMinutesByDay[log.day, default: 0] += log.meetingMinutes ?? 0
         }
         let now = Date()
         minutesByDay[day, default: []] += tasks.map { ($0.title, $0.doneMinutes ?? Int($0.elapsed(at: now) / 60)) }
@@ -221,8 +230,9 @@ final class TaskStore: ObservableObject {
         formatter.dateFormat = "yyyy-MM-dd"
         let days = (0..<dayCount).map { offset -> DayStats in
             let date = Calendar.current.date(byAdding: .day, value: offset, to: start) ?? start
-            var stats = DayStats(date: date)
-            for entry in minutesByDay[formatter.string(from: date)] ?? [] {
+            let key = formatter.string(from: date)
+            var stats = DayStats(date: date, meetingMinutes: meetingMinutesByDay[key] ?? 0)
+            for entry in minutesByDay[key] ?? [] {
                 if entry.minutes >= Self.forgottenTimerMinutes { skippedEntries += 1; continue }
                 stats.minutesByCategory[DayStats.category(of: entry.title), default: 0] += entry.minutes
             }
@@ -231,10 +241,10 @@ final class TaskStore: ObservableObject {
         return (days, skippedEntries)
     }
 
-    private func appendToHistory() {
-        guard !tasks.isEmpty else { return }
+    private func appendToHistory(meetingMinutes: Int) {
+        guard !tasks.isEmpty || meetingMinutes > 0 else { return }
         let url = Self.folder.appendingPathComponent("history.md")
-        let entry = Data((summary() + "\n\n").utf8)
+        let entry = Data((summary(meetingMinutes: meetingMinutes) + "\n\n").utf8)
         if let handle = try? FileHandle(forWritingTo: url) {
             handle.seekToEndOfFile()
             handle.write(entry)
@@ -253,6 +263,9 @@ final class PanelState: ObservableObject {
     @Published var showDone = false
     /// True while the panel shows past days' hours instead of today's list.
     @Published var showStats = false
+    /// True while the panel asks for the day's meeting hours before ending the day.
+    @Published var endDayPromptShown = false
+    @Published var meetingHoursDraft = ""
     @Published var renamingTaskID: UUID?
     @Published var renameDraft = ""
     /// The Up next row a dragged task is hovering over, so that row can show where the task will land.
@@ -452,6 +465,7 @@ struct ContentView: View {
     @ObservedObject var store: TaskStore
     @ObservedObject var ui: PanelState
     @FocusState private var renameFieldFocused: Bool
+    @FocusState private var meetingHoursFieldFocused: Bool
 
     /// The whole app lives in one island at the top middle of the screen, hugging the notch.
     /// Closed, it's a strip with the current task's name and time. Clicked, the full panel drops down from it.
@@ -542,15 +556,16 @@ struct ContentView: View {
                         Image(systemName: ui.showStats ? "list.bullet" : "chart.bar.fill")
                     }
                     .help(ui.showStats ? "Back to today" : "Hours on past days")
-                    Menu {
-                        Button("Clear Done and start a new day") { act { store.startNewDay() } }
-                    } label: { Image(systemName: "arrow.counterclockwise") }
-                        .menuStyle(.button).buttonStyle(.borderless).menuIndicator(.hidden).fixedSize()
-                        .help("Start a new day")
+                    Button {
+                        ui.meetingHoursDraft = ""
+                        act { ui.endDayPromptShown = true }
+                    } label: { Image(systemName: "moon.zzz.fill") }
+                        .help("End the day: log it, clear Done, and reset the timers")
                     Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }.help("Quit")
                 }
                 .foregroundStyle(.secondary)
             }
+            if ui.endDayPromptShown { endDayPrompt }
             if ui.showStats { statsView } else { todayList(cardTasks: cardTasks, todo: todo, done: done, doneTotal: doneTotal) }
         }
         .buttonStyle(Pressable())
@@ -576,8 +591,8 @@ struct ContentView: View {
         let thisWeek = Array(days.suffix(7))
         let thisWeekWeekdaysSoFar = thisWeek.filter { $0.date <= today && !Calendar.current.isDateInWeekend($0.date) }.count
         let tallestDay = max(days.map(\.minutes).max() ?? 0, 60)
-        let categories = days.flatMap(\.minutesByCategory)
-            .reduce(into: [String: Int]()) { totals, entry in totals[entry.key, default: 0] += entry.value }
+        let categories = days.flatMap { day in day.minutesByCategory.map { ($0.key, $0.value) } + [("meetings", day.meetingMinutes)] }
+            .reduce(into: [String: Int]()) { totals, entry in totals[entry.0, default: 0] += entry.1 }
             .filter { $0.value > 0 }.sorted { $0.value > $1.value }
         let weekdayFormatter = Self.dateFormatter("EEEEE")
         let dateFormatter = Self.dateFormatter("EEE MMM d")
@@ -594,15 +609,23 @@ struct ContentView: View {
                     VStack(spacing: 4) {
                         Text(day.minutes > 0 ? String(format: "%.1f", Double(day.minutes) / 60) : "")
                             .font(.system(size: 9, weight: .semibold)).monospacedDigit().foregroundStyle(.secondary)
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(LinearGradient(colors: cardGradients[0], startPoint: .bottom, endPoint: .top))
-                            .opacity(isWeekend ? 0.5 : 1)
-                            .frame(height: max(CGFloat(day.minutes) / CGFloat(tallestDay) * 110, 2))
+                        // Meetings stack on top of task time in their own color.
+                        VStack(spacing: 0) {
+                            if day.meetingMinutes > 0 {
+                                Rectangle().fill(LinearGradient(colors: meetingGradient, startPoint: .bottom, endPoint: .top))
+                                    .frame(height: CGFloat(day.meetingMinutes) / CGFloat(tallestDay) * 110)
+                            }
+                            Rectangle().fill(LinearGradient(colors: cardGradients[0], startPoint: .bottom, endPoint: .top))
+                                .frame(height: max(CGFloat(day.taskMinutes) / CGFloat(tallestDay) * 110, 2))
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .opacity(isWeekend ? 0.5 : 1)
                         Text(weekdayFormatter.string(from: day.date)).font(.caption2.bold())
                             .foregroundStyle(isWeekend ? .tertiary : .secondary)
                     }
                     .frame(maxWidth: .infinity)
-                    .help("\(dateFormatter.string(from: day.date)): \(TaskStore.format(minutes: day.minutes))")
+                    .help("\(dateFormatter.string(from: day.date)): \(TaskStore.format(minutes: day.minutes))"
+                          + (day.meetingMinutes > 0 ? ", \(TaskStore.format(minutes: day.meetingMinutes)) of it meetings" : ""))
                 }
             }
             .frame(height: 150, alignment: .bottom)
@@ -610,7 +633,8 @@ struct ContentView: View {
                 HStack(spacing: 8) {
                     Text(category).frame(width: 80, alignment: .leading).lineLimit(1)
                     GeometryReader { space in
-                        Capsule().fill(LinearGradient(colors: cardGradients[1], startPoint: .leading, endPoint: .trailing))
+                        Capsule().fill(LinearGradient(colors: category == "meetings" ? meetingGradient : cardGradients[1],
+                                                      startPoint: .leading, endPoint: .trailing))
                             .frame(width: max(space.size.width * CGFloat(minutes) / CGFloat(categories[0].value), 4))
                     }
                     .frame(height: 8)
@@ -623,6 +647,44 @@ struct ContentView: View {
                 Text("Left out \(skippedEntries) task\(skippedEntries == 1 ? "" : "s") over 8h, likely a timer left running.")
                     .font(.caption2).foregroundStyle(.tertiary)
             }
+        }
+    }
+
+    private let meetingGradient = cardGradients[2]
+
+    /// Asks how many hours of meetings the day had, then ends the day. Return ends it, Escape backs out.
+    private var endDayPrompt: some View {
+        HStack(spacing: 8) {
+            Text("Hours in meetings today")
+            TextField("0", text: $ui.meetingHoursDraft).textFieldStyle(.plain).frame(width: 40)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .focused($meetingHoursFieldFocused)
+                .onAppear { meetingHoursFieldFocused = true }
+                .onSubmit { finishEndingDay() }
+                .onExitCommand { act { ui.endDayPromptShown = false } }
+            Spacer()
+            Button("Cancel") { act { ui.endDayPromptShown = false } }.foregroundStyle(.secondary)
+            Button("End day") { finishEndingDay() }.bold().disabled(draftMeetingMinutes == nil)
+        }
+        .font(.callout)
+        .padding(10)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    /// The typed hours as minutes, or nil unless it's a number from 0 to 24. Blank means no meetings.
+    private var draftMeetingMinutes: Int? {
+        let text = ui.meetingHoursDraft.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        if text.isEmpty { return 0 }
+        guard let hours = Double(text), (0...24).contains(hours) else { return nil }
+        return Int((hours * 60).rounded())
+    }
+
+    private func finishEndingDay() {
+        guard let meetingMinutes = draftMeetingMinutes else { return }
+        act {
+            store.endDay(meetingMinutes: meetingMinutes)
+            ui.endDayPromptShown = false
         }
     }
 
