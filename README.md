@@ -21,6 +21,13 @@ See [gh-img-resize/README.md](gh-img-resize/README.md) for how it works.
 
 ## pr-watch
 
+<p>
+  <img src="pr-watch/docs/menu.png" width="388" alt="PR Watch menu open under its menu bar icon, listing your PRs and the ones you're reviewing">
+  <img src="pr-watch/docs/alerts.png" width="392" alt="Four PR Watch alerts: CI failed, Merged, octocat approved, hubot commented">
+</p>
+
+*Mockups with made-up PRs. The alerts show up as normal macOS notifications.*
+
 ```bash
 pr-watch/scripts/bundle.sh --install
 open ~/Applications/PRWatch.app
