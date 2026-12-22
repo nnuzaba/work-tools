@@ -82,8 +82,15 @@ final class Store: ObservableObject {
         let freshVersions = Set(freshSnapshot.notifications.map(\.version))
         let unalertedItems = freshSnapshot.notifications.filter { !seenState.alertedVersions.contains($0.version) }
         let previousHeads = seenState.commentedPRHeads
+        let previousFailingCommitKeys = seenState.failingCommitKeys
         seenState.alertedVersions = freshVersions
         seenState.commentedPRHeads = freshSnapshot.commentedPRs.mapValues(\.headRefOid)
+        // Remember failures on PRs missing from this poll, so they don't alert again when they come back.
+        let polledPRKeys = Set(freshSnapshot.myPRs.map(\.id))
+        let failuresNotPolled = (previousFailingCommitKeys ?? []).filter { failingCommitKey in
+            !polledPRKeys.contains { failingCommitKey.hasPrefix("\($0)@") }
+        }
+        seenState.failingCommitKeys = failuresNotPolled.union(freshSnapshot.myPRs.compactMap(\.failingCommitKey))
         let isBaselinePoll = !hasSeenBaseline
         if isBaselinePoll {
             seenState.viewedVersions = freshVersions
@@ -94,6 +101,10 @@ final class Store: ObservableObject {
         guard !isBaselinePoll, !alertsPaused else { return }
 
         let config = watchConfig
+        if config.notifyOnCIFailures, let previousFailingCommitKeys {
+            sendCIFailureAlerts(for: freshSnapshot.myPRs.filter { config.watches(repo: $0.repository.nameWithOwner) },
+                                alreadyFailing: previousFailingCommitKeys)
+        }
         var pendingAlerts: [PendingAlert] = []
         for item in unalertedItems {
             guard let prNumber = item.prNumber,
@@ -110,18 +121,28 @@ final class Store: ObservableObject {
             }
         }
         guard !pendingAlerts.isEmpty else { return }
+        let myPRKeys = freshSnapshot.myPRKeys
         let previousAlertedEventIDs = seenState.alertedEventIDs
         Task.detached {
             var alertedEventIDs = previousAlertedEventIDs
             for alert in pendingAlerts {
-                // One alert per event: skip it if we already alerted on it, or you or a bot did it.
+                // One alert per event: skip it if we already alerted on it, or you or a bot did it (your PRs merging still count).
                 guard let event = GitHub.latestEvent(repo: alert.repo, number: alert.prNumber),
-                      alertedEventIDs[alert.prKey] != event.id, !event.byViewer,
+                      alertedEventIDs[alert.prKey] != event.id,
+                      !event.byViewer || (event.eventType == "MergedEvent" && myPRKeys.contains(alert.prKey)),
                       let headline = event.headline else { continue }
                 alertedEventIDs[alert.prKey] = event.id
                 Alerts.send(headline: headline, prTitle: alert.prTitle, url: alert.url)
             }
             await self.saveAlertedEventIDs(alertedEventIDs)
+        }
+    }
+
+    /// Alerts once per failure. A re-run that fails again alerts again, because CI stops failing while it runs.
+    private func sendCIFailureAlerts(for myPRs: [PullRequest], alreadyFailing: Set<String>) {
+        for pr in myPRs {
+            guard let failingCommitKey = pr.failingCommitKey, !alreadyFailing.contains(failingCommitKey) else { continue }
+            Alerts.send(headline: "❌ CI failed", prTitle: pr.title, url: pr.url.appendingPathComponent("checks"))
         }
     }
 

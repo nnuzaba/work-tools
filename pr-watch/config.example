@@ -3,8 +3,11 @@
 # Use yes or no. Changes apply on the next poll (within a minute).
 
 # Reviews, comments, and merges on PRs you opened.
-# CI results and merge conflicts never pop up; the menu bar icon shows them.
+# Merge conflicts never pop up; the menu bar icon shows them.
 notify_on_my_prs=yes
+
+# CI failing on a PR you opened.
+notify_on_ci=yes
 
 # New comments or reviews on someone else's PR that you commented on or reviewed.
 # This also covers review requests: you only hear about them on PRs you already commented on.

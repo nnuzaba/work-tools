@@ -50,7 +50,7 @@ struct PullRequest: Identifiable, Decodable {
     var lastHumanLogin: String? { timelineItems?.nodes.reversed().lazy.compactMap(\.humanLogin).first }
     struct Commits: Decodable { let nodes: [Node] }
     struct Node: Decodable { let commit: Commit }
-    struct Commit: Decodable { let statusCheckRollup: Rollup? }
+    struct Commit: Decodable { let oid: String; let statusCheckRollup: Rollup? }
     struct Rollup: Decodable { let state: String }
 
     var id: String { "\(repository.nameWithOwner)#\(number)" }
@@ -60,6 +60,8 @@ struct PullRequest: Identifiable, Decodable {
     var ciState: String? { commits.nodes.first?.commit.statusCheckRollup?.state }
     var ciFailed: Bool { ciState == "FAILURE" || ciState == "ERROR" }
     var ciRunning: Bool { ciState == "PENDING" || ciState == "EXPECTED" }
+    /// Names the latest commit if its CI failed, so a new push that also fails counts as a new failure.
+    var failingCommitKey: String? { ciFailed ? commits.nodes.first.map { "\(id)@\($0.commit.oid)" } : nil }
     var hasConflicts: Bool { mergeable == "CONFLICTING" }
     var mergeCheckPending: Bool { mergeable == "UNKNOWN" }
     /// CI failed or the branch conflicts with its base. Either way you have something to fix.
@@ -171,7 +173,7 @@ enum GitHub {
     fragment prFields on PullRequest {
       number title url isDraft reviewDecision mergeable state updatedAt baseRefName headRefName
       repository { nameWithOwner }
-      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
     }
     """
 
@@ -317,8 +319,10 @@ struct PREvent {
     let byViewer: Bool
 
     /// Like "✅ alex approved". Nil if a bot did it or the person is unknown, so no alert goes out.
+    /// Your own merges just say "Merged", because GitHub credits auto-merge to you too.
     var headline: String? {
         guard let actorLogin, !actorIsBot else { return nil }
+        if byViewer && eventType == "MergedEvent" { return "🟣 Merged" }
         let (emoji, verb): (String, String)
         switch (eventType, reviewState) {
         case ("PullRequestReview", "APPROVED"): (emoji, verb) = ("✅", "approved")

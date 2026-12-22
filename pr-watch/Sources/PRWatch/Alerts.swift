@@ -4,6 +4,7 @@ import Foundation
 /// Re-read on every poll, so edits apply within a minute.
 struct WatchConfig {
     var notifyOnMyPRs = true
+    var notifyOnCIFailures = true
     var notifyOnPRsICommented = true
     var notifyOnPushesToPRsICommented = true
     var notifyOnAllMentions = false
@@ -23,6 +24,7 @@ struct WatchConfig {
             let isYes = parts[1] == "yes"
             switch parts[0] {
             case "notify_on_my_prs": config.notifyOnMyPRs = isYes
+            case "notify_on_ci": config.notifyOnCIFailures = isYes
             case "notify_on_prs_i_commented": config.notifyOnPRsICommented = isYes
             case "notify_on_pushes_to_prs_i_commented": config.notifyOnPushesToPRsICommented = isYes
             case "notify_on_all_mentions": config.notifyOnAllMentions = isYes
@@ -42,7 +44,7 @@ struct WatchConfig {
 /// Decides which GitHub notifications become Mac alerts, and sends them.
 enum Alerts {
     /// True if your settings say this notification deserves a Mac alert.
-    /// CI results and merge conflicts never pop up: the menu bar icon already shows them.
+    /// CI failures don't come through here (see `Store.sendCIFailureAlerts`), and merge conflicts only show in the menu bar.
     static func shouldAlert(for item: GitHubNotification, config: WatchConfig, snapshot: Snapshot) -> Bool {
         guard config.watches(repo: item.repository.fullName) else { return false }
         // GitHub's reason flips from "author" to "comment" once you comment on your own PR,
@@ -92,6 +94,9 @@ struct SeenState: Codable {
     /// The last event we alerted about on each PR, keyed by "owner/repo#123",
     /// so a bot bumping the thread doesn't repeat an old alert.
     var alertedEventIDs: [String: String] = [:]
+    /// Commits on your open PRs whose CI was failing when last polled, as "owner/repo#123@commit".
+    /// Nil until the first poll that tracks CI, so old failures aren't replayed as alerts.
+    var failingCommitKeys: Set<String>?
 
     private static let file = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".local/state/pr-watch-app/seen.json")
@@ -117,5 +122,6 @@ extension SeenState {
         viewedVersions = try saved.decodeIfPresent(Set<String>.self, forKey: .viewedVersions) ?? []
         commentedPRHeads = try saved.decodeIfPresent([String: String].self, forKey: .commentedPRHeads) ?? [:]
         alertedEventIDs = try saved.decodeIfPresent([String: String].self, forKey: .alertedEventIDs) ?? [:]
+        failingCommitKeys = try saved.decodeIfPresent(Set<String>.self, forKey: .failingCommitKeys)
     }
 }
