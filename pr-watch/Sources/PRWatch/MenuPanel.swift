@@ -184,7 +184,7 @@ struct MenuPanel: View {
         return store.snapshot.waitingOnAuthorPRKeys.contains(pr.id) ? 1 : 0
     }
 
-    /// Drops the owner ("PromiseNetwork/promisepay#12" → "promisepay#12") so the status fits.
+    /// Drops the owner ("octo-org/storefront#12" → "storefront#12") so the status fits.
     private func shortName(_ fullName: String) -> String {
         fullName.split(separator: "/", maxSplits: 1).last.map(String.init) ?? fullName
     }
