@@ -35,4 +35,4 @@ A floating always-on-top task timer. The whole app is one file, `TaskFloat.swift
 
 ## History
 
-Before TaskFloat moved into work-tools, it was its own repo at `~/repos/taskfloat`. Transcripts of those sessions are in `~/.claude/projects/-Users-nuzaba-nuzhat-repos-taskfloat/*.jsonl`, and they're the only record of changes made before the move.
+Before TaskFloat moved into work-tools, it was its own repo at `~/repos/taskfloat`. Transcripts of those sessions are in `~/.claude/projects/*-repos-taskfloat/*.jsonl`, and they're the only record of changes made before the move.
