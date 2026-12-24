@@ -454,14 +454,25 @@ struct FlickeringFire: NSViewRepresentable {
     func updateNSView(_ view: FireView, context: Context) {}
 }
 
-/// How much time on the running task's clock between confetti bursts.
-let confettiInterval: TimeInterval = 5 * 60
+/// How much time on the running task's clock between celebrations.
+let celebrationInterval: TimeInterval = 5 * 60
 
-/// Throws a short burst of confetti out of the island. The pieces fly in a clear, click-through window that
-/// covers the island's screen and is only on screen during the burst. Core Animation moves the pieces on its own.
+/// The animations that can play when a task reaches a whole `celebrationInterval`.
+enum Celebration: String, CaseIterable {
+    /// Paper pieces popping out of the island, then falling.
+    case confetti
+    /// Round bursts of sparks going off around the top half of the screen.
+    case fireworks
+    /// Gold glitter drifting down from the whole top edge of the screen.
+    case glitter
+}
+
+/// Plays celebrations in a clear, click-through window that covers the island's screen and is only on screen
+/// while one plays. Core Animation moves the pieces on its own.
 @MainActor
-final class ConfettiCannon {
+final class CelebrationPlayer {
     private let window: NSWindow
+    private var lastPlayed: Celebration?
 
     init() {
         window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
@@ -477,45 +488,120 @@ final class ConfettiCannon {
         window.contentView = view
     }
 
-    /// Pops confetti out of the bottom edge of `island` (a window frame). The pieces fly out, then fall and fade.
-    func burst(from island: NSRect) {
+    /// Plays a random celebration, never the same one twice in a row. `island` is a window frame.
+    func playRandom(from island: NSRect) {
+        if let next = Celebration.allCases.filter({ $0 != lastPlayed }).randomElement() { play(next, from: island) }
+    }
+
+    func play(_ celebration: Celebration, from island: NSRect) {
         guard let screen = islandScreen()?.frame, let canvas = window.contentView?.layer else { return }
+        lastPlayed = celebration
         window.setFrame(screen, display: false)
-        let emitter = CAEmitterLayer()
-        emitter.emitterShape = .line
-        emitter.emitterPosition = CGPoint(x: island.midX - screen.minX, y: island.minY - screen.minY)
-        emitter.emitterSize = CGSize(width: island.width * 0.8, height: 1)
-        emitter.beginTime = CACurrentMediaTime()
-        emitter.emitterCells = cardGradients.joined().map(Self.piece)
-        canvas.addSublayer(emitter)
+        // Everything one celebration draws goes in its own layer, so it can all be removed at once.
+        let stage = CALayer()
+        stage.frame = CGRect(origin: .zero, size: screen.size)
+        canvas.addSublayer(stage)
         window.orderFrontRegardless()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { emitter.birthRate = 0 }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            emitter.removeFromSuperlayer()
+
+        let islandEdge = CGRect(x: island.midX - screen.minX - island.width * 0.4, y: island.minY - screen.minY,
+                                width: island.width * 0.8, height: 0)
+        switch celebration {
+        case .confetti:
+            emit(cardGradients.joined().map(Self.confettiPiece), along: islandEdge, for: 0.35, on: stage)
+        case .glitter:
+            let topEdge = CGRect(x: 0, y: screen.height, width: screen.width, height: 0)
+            emit([0xFFD43B, 0xFFF3BF, 0xFFA94D].map { Self.glitterPiece(Color(hex: $0)) }, along: topEdge, for: 1.5, on: stage)
+        case .fireworks:
+            for (index, colors) in (cardGradients + cardGradients).shuffled().enumerated() {
+                let center = CGRect(x: screen.width * .random(in: 0.15...0.85), y: screen.height * .random(in: 0.5...0.85),
+                                    width: 0, height: 0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + Double(index) * 0.3) { [weak self] in
+                    self?.emit(colors.map(Self.spark), along: center, for: 0.1, on: stage)
+                }
+            }
+        }
+        // Long enough for the slowest celebration's last piece to fade.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            stage.removeFromSuperlayer()
             if canvas.sublayers?.isEmpty ?? true { self?.window.orderOut(nil) }
         }
     }
 
-    /// One kind of confetti piece: a small spinning rectangle in `color` that falls under gravity.
-    private static func piece(_ color: Color) -> CAEmitterCell {
-        let cell = CAEmitterCell()
-        cell.contents = NSImage(size: NSSize(width: 8, height: 4), flipped: false) { rect in
+    /// Throws out pieces for `duration` seconds from anywhere along `line`, or from one point when it has no width.
+    private func emit(_ pieces: [CAEmitterCell], along line: CGRect, for duration: TimeInterval, on stage: CALayer) {
+        let emitter = CAEmitterLayer()
+        emitter.emitterShape = line.width > 0 ? .line : .point
+        emitter.emitterPosition = CGPoint(x: line.midX, y: line.midY)
+        emitter.emitterSize = CGSize(width: line.width, height: 1)
+        emitter.beginTime = CACurrentMediaTime()
+        emitter.emitterCells = pieces
+        stage.addSublayer(emitter)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { emitter.birthRate = 0 }
+    }
+
+    /// A small spinning rectangle that shoots out and falls. Layer y runs upward, so negative is down.
+    private static func confettiPiece(_ color: Color) -> CAEmitterCell {
+        let cell = piece(NSSize(width: 8, height: 4)) { rect in
             NSColor(color).setFill()
             rect.fill()
-            return true
-        }.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
         cell.birthRate = 30
         cell.lifetime = 4.5
         cell.velocity = 420
         cell.velocityRange = 200
         cell.emissionRange = .pi * 2
-        // Layer y runs upward, so negative is down.
         cell.yAcceleration = -650
         cell.spin = 4
         cell.spinRange = 8
         cell.scale = 1.2
         cell.scaleRange = 0.5
         cell.alphaSpeed = -0.2
+        return cell
+    }
+
+    /// A dot that drifts down and shrinks away.
+    private static func glitterPiece(_ color: Color) -> CAEmitterCell {
+        let cell = dot(color)
+        cell.birthRate = 80
+        cell.lifetime = 4
+        cell.velocity = 80
+        cell.velocityRange = 60
+        cell.emissionLongitude = -.pi / 2
+        cell.emissionRange = .pi / 4
+        cell.yAcceleration = -60
+        cell.scaleRange = 0.5
+        cell.scaleSpeed = -0.12
+        cell.alphaSpeed = -0.25
+        return cell
+    }
+
+    /// A spark that flies straight out from the burst's center, so together they make a round firework.
+    private static func spark(_ color: Color) -> CAEmitterCell {
+        let cell = dot(color)
+        cell.birthRate = 700
+        cell.lifetime = 1.8
+        cell.velocity = 170
+        cell.velocityRange = 90
+        cell.emissionRange = .pi * 2
+        cell.yAcceleration = -90
+        cell.scaleSpeed = -0.4
+        cell.alphaSpeed = -0.55
+        return cell
+    }
+
+    private static func dot(_ color: Color) -> CAEmitterCell {
+        piece(NSSize(width: 7, height: 7)) { rect in
+            NSColor(color).setFill()
+            NSBezierPath(ovalIn: rect).fill()
+        }
+    }
+
+    private static func piece(_ size: NSSize, draw: @escaping (NSRect) -> Void) -> CAEmitterCell {
+        let cell = CAEmitterCell()
+        cell.contents = NSImage(size: size, flipped: false) { rect in
+            draw(rect)
+            return true
+        }.cgImage(forProposedRect: nil, context: nil, hints: nil)
         return cell
     }
 }
@@ -1054,8 +1140,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var store: TaskStore?
     private var menuBarItem: NSStatusItem?
     private var toggleHotKey: EventHotKeyRef?
-    private var confetti: ConfettiCannon?
-    private var confettiTimer: Timer?
+    private var celebrations: CelebrationPlayer?
+    private var celebrationTimer: Timer?
     private var tasksWatcher: AnyCancellable?
 
     static func main() {
@@ -1082,11 +1168,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerToggleHotKey()
         showIslandWhenUnfocused(panel, ui: ui)
         followScreenChanges(panel, ui: ui)
-        let confetti = ConfettiCannon()
-        self.confetti = confetti
-        tasksWatcher = store.$tasks.sink { [weak self] tasks in self?.scheduleConfetti(for: tasks) }
-        if CommandLine.arguments.contains("--confetti-now") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { confetti.burst(from: panel.frame) }
+        let celebrations = CelebrationPlayer()
+        self.celebrations = celebrations
+        tasksWatcher = store.$tasks.sink { [weak self] tasks in self?.scheduleCelebration(for: tasks) }
+        // For trying one out: `--celebrate-now` plays a random celebration, `--celebrate-now fireworks` that one.
+        if let flag = CommandLine.arguments.firstIndex(of: "--celebrate-now") {
+            let named = CommandLine.arguments.dropFirst(flag + 1).first.flatMap(Celebration.init)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                if let named { celebrations.play(named, from: panel.frame) } else { celebrations.playRandom(from: panel.frame) }
+            }
         }
         let workspaceEvents = NSWorkspace.shared.notificationCenter
         for sleepEvent in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification] {
@@ -1124,17 +1214,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Sets a one-shot timer for the next whole `confettiInterval` on the running task's clock, so confetti
+    /// Sets a one-shot timer for the next whole `celebrationInterval` on the running task's clock, so one
     /// lands at 0:05:00, 0:10:00 and so on. Any change to the tasks sets it again; with nothing running, there's none.
-    private func scheduleConfetti(for tasks: [TaskItem]) {
-        confettiTimer?.invalidate()
+    private func scheduleCelebration(for tasks: [TaskItem]) {
+        celebrationTimer?.invalidate()
         guard let running = tasks.first(where: { $0.startedAt != nil }) else { return }
-        let wait = confettiInterval - running.elapsed(at: Date()).truncatingRemainder(dividingBy: confettiInterval)
-        confettiTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+        let wait = celebrationInterval - running.elapsed(at: Date()).truncatingRemainder(dividingBy: celebrationInterval)
+        celebrationTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let panel = self.panel, let store = self.store else { return }
-                if panel.isVisible { self.confetti?.burst(from: panel.frame) }
-                self.scheduleConfetti(for: store.tasks)
+                if panel.isVisible { self.celebrations?.playRandom(from: panel.frame) }
+                self.scheduleCelebration(for: store.tasks)
             }
         }
     }
