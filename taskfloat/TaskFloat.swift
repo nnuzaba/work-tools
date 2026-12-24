@@ -12,11 +12,18 @@ struct TaskItem: Codable, Identifiable {
     var startedAt: Date?
     var doneMinutes: Int?
     var isPausedOnCard: Bool?
+    /// The longest the stopwatch has run without a stop, up to the last stop. Missing until the first one.
+    var longestRunSeconds: TimeInterval?
 
     var showsAsCard: Bool { startedAt != nil || isPausedOnCard == true }
 
     func elapsed(at now: Date) -> TimeInterval {
         seconds + (startedAt.map { now.timeIntervalSince($0) } ?? 0)
+    }
+
+    /// The longest unbroken run, counting one still going. Time saved before runs were tracked counts as one run.
+    func longestRun(at now: Date) -> TimeInterval {
+        max(longestRunSeconds ?? seconds, startedAt.map { now.timeIntervalSince($0) } ?? 0)
     }
 }
 
@@ -26,6 +33,8 @@ struct DayStats: Identifiable {
     var date: Date
     var minutesByCategory: [String: Int] = [:]
     var meetingMinutes = 0
+    /// The last day covered, which is later than `date` when a list was kept going over several days.
+    var lastDate: Date
     var id: Date { date }
     var taskMinutes: Int { minutesByCategory.values.reduce(0, +) }
     var minutes: Int { taskMinutes + meetingMinutes }
@@ -40,10 +49,24 @@ struct DayStats: Identifiable {
 /// Holds today's tasks and saves them to disk on every change. A fresh list starts only when the user asks.
 @MainActor
 final class TaskStore: ObservableObject {
-    private struct Saved: Codable { var day: String; var tasks: [TaskItem] }
+    /// `lastDay` is missing from files saved before lists could span several days.
+    private struct Saved: Codable { var day: String; var tasks: [TaskItem]; var lastDay: String? }
 
     @Published var tasks: [TaskItem] = [] { didSet { save() } }
-    private var day = TaskStore.dayKey()
+    /// The day work on this list began. Only meaningful once a task has tracked time, so read `day` instead.
+    private var firstWorkedDay = TaskStore.dayKey()
+    /// The day this list counts toward: the day its first task was worked on, or the current day until then.
+    /// So ending Tuesday on Tuesday night leaves the next list free to become Wednesday's.
+    var day: String { hasTrackedWork ? firstWorkedDay : Self.dayKey() }
+    /// The last day a timer ran on this list. Later than `day` when the list was kept going over several days.
+    var lastDay: String {
+        if tasks.contains(where: { $0.startedAt != nil }) { return max(day, Self.dayKey()) }
+        return max(day, lastTimedDay ?? day)
+    }
+    private var lastTimedDay: String?
+    private var hasTrackedWork: Bool {
+        tasks.contains { $0.startedAt != nil || $0.seconds > 0 || $0.doneMinutes != nil }
+    }
     private static let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("TaskFloat")
     private static let stateFile = folder.appendingPathComponent("state.json")
@@ -51,24 +74,55 @@ final class TaskStore: ObservableObject {
 
     /// One finished day as saved in days/<day>.json.
     /// `meetingMinutes` is missing from files saved before meetings were tracked.
-    private struct DayLog: Codable { var day: String; var tasks: [LoggedTask]; var meetingMinutes: Int? }
-    private struct LoggedTask: Codable { var title: String; var minutes: Int; var isDone: Bool }
+    /// `lastDay` is set when the list ran past `day`. All its time counts toward `day`.
+    private struct DayLog: Codable { var day: String; var tasks: [LoggedTask]; var meetingMinutes: Int?; var lastDay: String? }
+    /// `longestRunMinutes` is missing from files saved before runs were tracked.
+    private struct LoggedTask: Codable {
+        var title: String
+        var minutes: Int
+        var isDone: Bool
+        var longestRunMinutes: Int?
+    }
 
     init() {
         try? FileManager.default.createDirectory(at: Self.daysFolder, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: Self.stateFile),
            let saved = try? JSONDecoder().decode(Saved.self, from: data) {
-            day = saved.day
+            firstWorkedDay = saved.day
+            lastTimedDay = saved.lastDay
             tasks = saved.tasks
         }
     }
 
-    /// The date label for a list. The day flips at 4am, so a late-night session counts toward the day it started.
-    static func dayKey(_ date: Date = Date()) -> String {
+    /// The day a moment counts toward, as yyyy-MM-dd. The day flips at 4am, so a late-night session counts toward
+    /// the day it started.
+    static func dayKey(_ date: Date = Date()) -> String { keyFormatter.string(from: date.addingTimeInterval(-4 * 3600)) }
+
+    private static let keyFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date.addingTimeInterval(-4 * 3600))
+        formatter.timeZone = .autoupdatingCurrent
+        return formatter
+    }()
+
+    /// "Thursday", or "Thu – Sat" for several days.
+    static func dayName(_ first: Date, _ last: Date) -> String {
+        if first >= last { return first.formatted(.dateTime.weekday(.wide)) }
+        return "\(first.formatted(.dateTime.weekday())) – \(last.formatted(.dateTime.weekday()))"
     }
+
+    /// "Thursday, Dec 24", or "Thu – Sat, Dec 24 – 26" for several days.
+    static func dayTitle(_ first: Date, _ last: Date) -> String {
+        let monthAndDay = DateIntervalFormatter()
+        monthAndDay.dateTemplate = "MMMd"
+        return "\(dayName(first, last)), \(monthAndDay.string(from: first, to: max(first, last)))"
+    }
+
+    /// The days this list covers, named for the screen.
+    var listDayName: String { Self.dayName(Self.date(day), Self.date(lastDay)) }
+    var listDayTitle: String { Self.dayTitle(Self.date(day), Self.date(lastDay)) }
+
+    private static func date(_ key: String) -> Date { keyFormatter.date(from: key) ?? Date() }
 
     static func format(minutes: Int) -> String {
         minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h \(minutes % 60)m"
@@ -79,7 +133,6 @@ final class TaskStore: ObservableObject {
     func endDay(meetingMinutes: Int) {
         appendToHistory(meetingMinutes: meetingMinutes)
         saveDayLog(meetingMinutes: meetingMinutes)
-        day = Self.dayKey()
         tasks = tasks.filter { $0.doneMinutes == nil }.map { TaskItem(title: $0.title) }
     }
 
@@ -105,6 +158,8 @@ final class TaskStore: ObservableObject {
     /// Stops the stopwatch. With `keepOnCard` the task stays up top as a paused card instead of going to Up next.
     func pause(_ id: UUID, keepOnCard: Bool) {
         update(id) { task in
+            if task.startedAt != nil { lastTimedDay = Self.dayKey() }
+            task.longestRunSeconds = task.longestRun(at: Date())
             task.seconds = task.elapsed(at: Date())
             task.startedAt = nil
             task.isPausedOnCard = keepOnCard ? true : nil
@@ -119,6 +174,8 @@ final class TaskStore: ObservableObject {
     /// Stops the stopwatch and logs whole minutes.
     func complete(_ id: UUID) {
         update(id) { task in
+            if task.startedAt != nil { lastTimedDay = Self.dayKey() }
+            task.longestRunSeconds = task.longestRun(at: Date())
             task.seconds = task.elapsed(at: Date())
             task.startedAt = nil
             task.isPausedOnCard = nil
@@ -167,18 +224,20 @@ final class TaskStore: ObservableObject {
         let open = alphabetical.filter { $0.doneMinutes == nil }
             .map { "- \($0.title) — \(Self.format(minutes: Int($0.elapsed(at: Date()) / 60)))" }
         let total = tasks.compactMap(\.doneMinutes).reduce(0, +)
-        var lines = ["## \(day)", "Done (\(Self.format(minutes: total))):"] + done
+        var lines = ["## \(day)" + (lastDay > day ? " to \(lastDay)" : ""), "Done (\(Self.format(minutes: total))):"] + done
         if !open.isEmpty { lines += ["In progress:"] + open }
         if meetingMinutes > 0 { lines += ["Meetings: \(Self.format(minutes: meetingMinutes))"] }
         return lines.joined(separator: "\n")
     }
 
     private func update(_ id: UUID, _ change: (inout TaskItem) -> Void) {
+        // Settles the list's day just before its first tracked work. After that, `day` no longer moves.
+        firstWorkedDay = day
         if let index = tasks.firstIndex(where: { $0.id == id }) { change(&tasks[index]) }
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(Saved(day: day, tasks: tasks)) {
+        if let data = try? JSONEncoder().encode(Saved(day: day, tasks: tasks, lastDay: lastDay)) {
             try? data.write(to: Self.stateFile, options: .atomic)
         }
     }
@@ -188,7 +247,8 @@ final class TaskStore: ObservableObject {
     private func saveDayLog(meetingMinutes: Int) {
         let now = Date()
         let entries = alphabetical
-            .map { LoggedTask(title: $0.title, minutes: $0.doneMinutes ?? Int($0.elapsed(at: now) / 60), isDone: $0.doneMinutes != nil) }
+            .map { LoggedTask(title: $0.title, minutes: $0.doneMinutes ?? Int($0.elapsed(at: now) / 60), isDone: $0.doneMinutes != nil,
+                              longestRunMinutes: Int($0.longestRun(at: now) / 60)) }
             .filter { $0.isDone || $0.minutes > 0 }
         guard !entries.isEmpty || meetingMinutes > 0 else { return }
         let url = Self.daysFolder.appendingPathComponent("\(day).json")
@@ -196,44 +256,44 @@ final class TaskStore: ObservableObject {
             ?? DayLog(day: day, tasks: [])
         log.tasks += entries
         log.meetingMinutes = (log.meetingMinutes ?? 0) + meetingMinutes
+        if lastDay > (log.lastDay ?? day) { log.lastDay = lastDay }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(log) { try? data.write(to: url, options: .atomic) }
     }
 
-    /// A single task log entry this long is a timer someone forgot to stop, so stats leave it out.
+    /// A timer that ran this long without a stop is one someone forgot, so stats leave its task out.
     static let forgottenTimerMinutes = 8 * 60
 
-    /// Today at midnight, where today flips at 4am like `dayKey`.
-    static func today() -> Date {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: dayKey()) ?? Date()
-    }
+    /// The current day at midnight, by the same rules as `dayKey`: it flips at 4am.
+    static func today() -> Date { date(dayKey()) }
 
     /// Minutes per day for `dayCount` days from `start`, from days/<day>.json plus today's live list.
     /// Days with nothing logged, including days still ahead, come back as 0. Also counts entries left out as forgotten timers.
     func days(from start: Date, count dayCount: Int) -> (days: [DayStats], skippedEntries: Int) {
         var skippedEntries = 0
-        var minutesByDay: [String: [(title: String, minutes: Int)]] = [:]
+        var minutesByDay: [String: [(title: String, minutes: Int, longestRun: Int)]] = [:]
         var meetingMinutesByDay: [String: Int] = [:]
+        var lastDayByDay = [day: lastDay]
         let files = (try? FileManager.default.contentsOfDirectory(at: Self.daysFolder, includingPropertiesForKeys: nil)) ?? []
         for file in files where file.pathExtension == "json" {
             guard let log = (try? Data(contentsOf: file)).flatMap({ try? JSONDecoder().decode(DayLog.self, from: $0) }) else { continue }
-            minutesByDay[log.day, default: []] += log.tasks.map { ($0.title, $0.minutes) }
+            minutesByDay[log.day, default: []] += log.tasks.map { ($0.title, $0.minutes, $0.longestRunMinutes ?? $0.minutes) }
             meetingMinutesByDay[log.day, default: 0] += log.meetingMinutes ?? 0
+            lastDayByDay[log.day] = max(lastDayByDay[log.day] ?? log.day, log.lastDay ?? log.day)
         }
         let now = Date()
-        minutesByDay[day, default: []] += tasks.map { ($0.title, $0.doneMinutes ?? Int($0.elapsed(at: now) / 60)) }
+        minutesByDay[day, default: []] += tasks.map {
+            ($0.title, $0.doneMinutes ?? Int($0.elapsed(at: now) / 60), Int($0.longestRun(at: now) / 60))
+        }
 
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
         let days = (0..<dayCount).map { offset -> DayStats in
             let date = Calendar.current.date(byAdding: .day, value: offset, to: start) ?? start
-            let key = formatter.string(from: date)
-            var stats = DayStats(date: date, meetingMinutes: meetingMinutesByDay[key] ?? 0)
+            let key = Self.keyFormatter.string(from: date)
+            var stats = DayStats(date: date, meetingMinutes: meetingMinutesByDay[key] ?? 0,
+                                 lastDate: lastDayByDay[key].map(Self.date) ?? date)
             for entry in minutesByDay[key] ?? [] {
-                if entry.minutes >= Self.forgottenTimerMinutes { skippedEntries += 1; continue }
+                if entry.longestRun >= Self.forgottenTimerMinutes { skippedEntries += 1; continue }
                 stats.minutesByCategory[DayStats.category(of: entry.title), default: 0] += entry.minutes
             }
             return stats
@@ -543,7 +603,7 @@ struct ContentView: View {
         let doneTotal = TaskStore.format(minutes: done.compactMap(\.doneMinutes).reduce(0, +))
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(ui.showStats ? "Last 2 weeks" : "Today").font(.title3.bold()).allowsHitTesting(false)
+                Text(ui.showStats ? "Last 2 weeks" : store.listDayTitle).font(.title3.bold()).allowsHitTesting(false)
                 if !done.isEmpty && !ui.showStats {
                     Text("🔥 \(doneTotal)").font(.caption.bold()).foregroundStyle(.orange)
                         .padding(.horizontal, 8).padding(.vertical, 3)
@@ -555,12 +615,12 @@ struct ContentView: View {
                     Button { act { ui.showStats.toggle() } } label: {
                         Image(systemName: ui.showStats ? "list.bullet" : "chart.bar.fill")
                     }
-                    .help(ui.showStats ? "Back to today" : "Hours on past days")
+                    .help(ui.showStats ? "Back to the list" : "Hours on past days")
                     Button {
                         ui.meetingHoursDraft = ""
                         act { ui.endDayPromptShown = true }
                     } label: { Image(systemName: "moon.zzz.fill") }
-                        .help("End the day: log it, clear Done, and reset the timers")
+                        .help("End \(store.listDayTitle): log it, clear Done, and reset the timers")
                     Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }.help("Quit")
                 }
                 .foregroundStyle(.secondary)
@@ -576,8 +636,9 @@ struct ContentView: View {
     }
 
     /// Last week and this week's tracked hours, one bar per day, and where the time went by category.
-    /// Weeks run Saturday to Friday. Weekend hours add to a week's total, but the daily average still divides
-    /// by weekdays only, so weekend work counts as extra. Read from disk on each draw, which is cheap.
+    /// Weeks run Saturday to Friday. A list kept going over several days is one bar, on the day it started.
+    /// Weekend hours add to a week's total, but the daily average still divides by weekdays only, so weekend work
+    /// counts as extra. Read from disk on each draw, which is cheap.
     @ViewBuilder private var statsView: some View {
         let today = TaskStore.today()
         // Calendar weekdays run 1 (Sunday) to 7 (Saturday), so this is 0 on Saturday, 1 on Sunday, and so on.
@@ -590,21 +651,25 @@ struct ContentView: View {
         let lastWeek = Array(days.prefix(7))
         let thisWeek = Array(days.suffix(7))
         let thisWeekWeekdaysSoFar = thisWeek.filter { $0.date <= today && !Calendar.current.isDateInWeekend($0.date) }.count
+        // Empty days inside a several-day list's stretch get no bar of their own.
+        let bars = days.filter { day in
+            day.minutes > 0 || !days.contains { $0.date < day.date && day.date <= $0.lastDate }
+        }
+        let firstBarThisWeek = bars.first { $0.date >= thisWeekStart }?.id
         let tallestDay = max(days.map(\.minutes).max() ?? 0, 60)
         let categories = days.flatMap { day in day.minutesByCategory.map { ($0.key, $0.value) } + [("meetings", day.meetingMinutes)] }
             .reduce(into: [String: Int]()) { totals, entry in totals[entry.0, default: 0] += entry.1 }
             .filter { $0.value > 0 }.sorted { $0.value > $1.value }
         let weekdayFormatter = Self.dateFormatter("EEEEE")
-        let dateFormatter = Self.dateFormatter("EEE MMM d")
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 weekTile("Last week", lastWeek, weekdays: 5)
                 weekTile("This week", thisWeek, weekdays: thisWeekWeekdaysSoFar)
             }
             HStack(alignment: .bottom, spacing: 5) {
-                ForEach(Array(days.enumerated()), id: \.element.id) { index, day in
+                ForEach(bars) { day in
                     // A wider gap between the two weeks.
-                    if index == 7 { Color.clear.frame(width: 6) }
+                    if day.id == firstBarThisWeek { Color.clear.frame(width: 6) }
                     let isWeekend = Calendar.current.isDateInWeekend(day.date)
                     VStack(spacing: 4) {
                         Text(day.minutes > 0 ? String(format: "%.1f", Double(day.minutes) / 60) : "")
@@ -620,11 +685,13 @@ struct ContentView: View {
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                         .opacity(isWeekend ? 0.5 : 1)
-                        Text(weekdayFormatter.string(from: day.date)).font(.caption2.bold())
+                        Text(weekdayFormatter.string(from: day.date)
+                             + (day.lastDate > day.date ? "–" + weekdayFormatter.string(from: day.lastDate) : ""))
+                            .font(.caption2.bold()).fixedSize()
                             .foregroundStyle(isWeekend ? .tertiary : .secondary)
                     }
                     .frame(maxWidth: .infinity)
-                    .help("\(dateFormatter.string(from: day.date)): \(TaskStore.format(minutes: day.minutes))"
+                    .help("\(TaskStore.dayTitle(day.date, day.lastDate)): \(TaskStore.format(minutes: day.minutes))"
                           + (day.meetingMinutes > 0 ? ", \(TaskStore.format(minutes: day.meetingMinutes)) of it meetings" : ""))
                 }
             }
@@ -644,7 +711,7 @@ struct ContentView: View {
                 .font(.caption)
             }
             if skippedEntries > 0 {
-                Text("Left out \(skippedEntries) task\(skippedEntries == 1 ? "" : "s") over 8h, likely a timer left running.")
+                Text("Left out \(skippedEntries) task\(skippedEntries == 1 ? "" : "s") whose timer ran over 8h without a stop, likely left running.")
                     .font(.caption2).foregroundStyle(.tertiary)
             }
         }
@@ -655,7 +722,7 @@ struct ContentView: View {
     /// Asks how many hours of meetings the day had, then ends the day. Return ends it, Escape backs out.
     private var endDayPrompt: some View {
         HStack(spacing: 8) {
-            Text("Hours in meetings today")
+            Text("\(store.listDayName) meeting hours")
             TextField("0", text: $ui.meetingHoursDraft).textFieldStyle(.plain).frame(width: 40)
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -665,7 +732,7 @@ struct ContentView: View {
                 .onExitCommand { act { ui.endDayPromptShown = false } }
             Spacer()
             Button("Cancel") { act { ui.endDayPromptShown = false } }.foregroundStyle(.secondary)
-            Button("End day") { finishEndingDay() }.bold().disabled(draftMeetingMinutes == nil)
+            Button("End \(store.listDayName)") { finishEndingDay() }.bold().disabled(draftMeetingMinutes == nil)
         }
         .font(.callout)
         .padding(10)

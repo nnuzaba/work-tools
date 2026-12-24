@@ -16,6 +16,7 @@ A floating always-on-top task timer. The whole app is one file, `TaskFloat.swift
 - **It's one island at the top middle of the screen**, black while a task runs and bright yellow while nothing runs, over the menu bar, hugging the notch. It goes on the screen with a notch, or else the main screen. The window is borderless (so the top corners stay square) at the `.statusBar` level (the floating level sits under the menu bar). Set the level after `isFloatingPanel`, which resets it.
 - **Closed**, when the panel isn't the key window, it's a strip: the current task's name left of the notch, its time right of it. On a screen with no notch the middle gap shrinks to 12pt.
 - **Open**, once clicked (the panel becomes key), the full panel drops down from it. Clicking another window closes it again. There are no themes, no dragging and no saved frame: the window is always exactly its SwiftUI content's size, placed by `place(contentSize:)`. The task list grows until it would run off the screen, then scrolls.
+- **A list's day** is set when its first task is started, not when the last list was ended, and stays put until End day. Days flip at 4am. A list kept going over several days (a weekend, a holiday) is one entry: it shows the whole range, and all its time counts toward the day it started.
 - **Confetti** pops out of the island at every whole 5 minutes on the running task's clock (`ConfettiCannon`), in a click-through window that's only up during the burst. One one-shot timer is set again on every task change, so nothing ticks while idle.
 
 ## Gotchas
